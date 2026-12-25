@@ -22,3 +22,4 @@ package itch_pkg;
     } itch_event_t;
 
 endpackage
+

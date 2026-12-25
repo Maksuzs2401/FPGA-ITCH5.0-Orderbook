@@ -1,0 +1,487 @@
+/*
+ * ============================================================================
+ * Raspberry Pi 4B (BCM2711) Source-Synchronous GPIO ITCH 5.0 Streamer &
+ * Live DE10-Nano (5CSEBA6U23I7) Silicon BBO Verifier
+ *
+ * Uses /dev/gpiomem directly (zero external libraries required).
+ * Matches data/rtl/itch_bbo_top.sv and data/rtl/de10_nano_pins.tcl pinout:
+ *   Pi -> FPGA (Outputs):
+ *     BCM  4..11 : gpio_w_data[0..7]  (DE10-Nano JP1 Pins  1..8)
+ *     BCM 12     : gpio_w_en          (DE10-Nano JP1 Pin   9)
+ *     BCM 18     : wclk               (DE10-Nano JP1 Pin  14)
+ *     BCM 2,3,14,15 : bbo_sel[0..3]   (DE10-Nano JP1 Pins 17..20)
+ *
+ *   FPGA -> Pi (Inputs):
+ *     BCM 13     : gpio_w_almost_full (DE10-Nano JP1 Pin  10)
+ *     BCM 19     : gpio_w_full        (DE10-Nano JP1 Pin  13)
+ *     BCM 16     : bbo_strobe         (DE10-Nano JP1 Pin  15)
+ *     BCM 17     : trade_trigger      (DE10-Nano JP1 Pin  16)
+ *     BCM 20..27 : bbo_byte[0..7]     (DE10-Nano JP1 Pins 21..28)
+ *
+ * Build on Raspberry Pi 4B:
+ *   gcc -O3 -Wall -o python/rpi_itch_fast python/rpi_itch_fast.c
+ * ============================================================================
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define GPIO_BLOCK_SIZE 4096
+
+/* BCM2711 GPIO register word offsets */
+#define GPFSEL0_OFF (0x00 / 4)
+#define GPSET0_OFF  (0x1C / 4)
+#define GPCLR0_OFF  (0x28 / 4)
+#define GPLEV0_OFF  (0x34 / 4)
+
+/* Bitmasks matched to de10_nano_pins.tcl */
+#define DATA_SHIFT      4
+#define DATA_MASK       (0xFFu << DATA_SHIFT) /* BCM 4..11 */
+#define PIN_WEN         (1u << 12)            /* BCM 12    */
+#define PIN_AFULL       (1u << 13)            /* BCM 13    */
+#define PIN_BBO_STROBE  (1u << 16)            /* BCM 16    */
+#define PIN_TRADE_TRIG  (1u << 17)            /* BCM 17    */
+#define PIN_WCLK        (1u << 18)            /* BCM 18    */
+#define PIN_WFULL       (1u << 19)            /* BCM 19    */
+#define BBO_BYTE_SHIFT  20                    /* BCM 20..27 */
+
+#define PIN_SEL0        (1u << 2)             /* BCM 2  */
+#define PIN_SEL1        (1u << 3)             /* BCM 3  */
+#define PIN_SEL2        (1u << 14)            /* BCM 14 */
+#define PIN_SEL3        (1u << 15)            /* BCM 15 */
+#define ALL_SEL_MASK    (PIN_SEL0 | PIN_SEL1 | PIN_SEL2 | PIN_SEL3)
+
+static volatile uint32_t *gpio_base = NULL;
+static volatile uint32_t *gpset0    = NULL;
+static volatile uint32_t *gpclr0    = NULL;
+static volatile uint32_t *gplev0    = NULL;
+
+typedef struct {
+    uint32_t bid_px;
+    uint32_t bid_qty;
+    uint32_t ask_px;
+    uint32_t ask_qty;
+} bbo_snapshot_t;
+
+static inline void spin_delay(int loops) {
+    for (int i = 0; i < loops; i++) {
+        /* Dummy volatile GPIO level read (~10-15 ns per iteration on Pi 4B) */
+        (void)*gplev0;
+    }
+}
+
+static int gpio_init(void) {
+    int fd = open("/dev/gpiomem", O_RDWR | O_SYNC);
+    if (fd < 0) {
+        perror("[FATAL] open(/dev/gpiomem) failed (run on Raspberry Pi or use sudo)");
+        return -1;
+    }
+
+    void *map = mmap(NULL, GPIO_BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) {
+        perror("[FATAL] mmap(/dev/gpiomem) failed");
+        return -1;
+    }
+
+    gpio_base = (volatile uint32_t *)map;
+    gpset0    = gpio_base + GPSET0_OFF;
+    gpclr0    = gpio_base + GPCLR0_OFF;
+    gplev0    = gpio_base + GPLEV0_OFF;
+
+    /* Drive all Pi -> FPGA outputs LOW before enabling output drivers */
+    *gpclr0 = DATA_MASK | PIN_WEN | PIN_WCLK | ALL_SEL_MASK;
+
+    const int out_pins[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 18};
+    const int in_pins[]  = {13, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27};
+
+    for (size_t i = 0; i < sizeof(out_pins) / sizeof(out_pins[0]); i++) {
+        int bcm   = out_pins[i];
+        int reg   = GPFSEL0_OFF + (bcm / 10);
+        int shift = (bcm % 10) * 3;
+        gpio_base[reg] = (gpio_base[reg] & ~(7u << shift)) | (1u << shift);
+    }
+
+    for (size_t i = 0; i < sizeof(in_pins) / sizeof(in_pins[0]); i++) {
+        int bcm   = in_pins[i];
+        int reg   = GPFSEL0_OFF + (bcm / 10);
+        int shift = (bcm % 10) * 3;
+        gpio_base[reg] = (gpio_base[reg] & ~(7u << shift));
+    }
+
+    *gpclr0 = DATA_MASK | PIN_WEN | PIN_WCLK | ALL_SEL_MASK;
+    spin_delay(20);
+    return 0;
+}
+
+/* Push 1 byte on gpio_w_data[7:0] with gpio_w_en = 1 and pulse posedge wclk */
+static inline void clock_byte(uint8_t b, int delay_loops) {
+    uint32_t set_bits = ((uint32_t)b << DATA_SHIFT) | PIN_WEN;
+    uint32_t clr_bits = (((uint32_t)(~b) & 0xFFu) << DATA_SHIFT) | PIN_WCLK;
+
+    *gpclr0 = clr_bits;
+    *gpset0 = set_bits;
+    spin_delay(delay_loops);
+
+    /* Rising edge: itch_bbo_top latches gpio_w_data & gpio_w_en */
+    *gpset0 = PIN_WCLK;
+    spin_delay(delay_loops);
+
+    *gpclr0 = PIN_WCLK;
+}
+
+/*
+ * Flush the 1-stage input boundary register (w_en_r, w_data_r) in itch_bbo_top
+ * into async_fifo while returning w_en_r cleanly to 0.
+ */
+static inline void flush_w_pipe(int delay_loops) {
+    *gpclr0 = DATA_MASK | PIN_WEN | PIN_WCLK;
+    spin_delay(delay_loops);
+    *gpset0 = PIN_WCLK;
+    spin_delay(delay_loops);
+    *gpclr0 = PIN_WCLK;
+    spin_delay(delay_loops);
+}
+
+/* Read all 16 bytes of {bid_px, bid_qty, ask_px, ask_qty} from FPGA mux */
+static void read_fpga_bbo(bbo_snapshot_t *out) {
+    uint8_t raw[16];
+    for (uint32_t idx = 0; idx < 16; idx++) {
+        uint32_t sel_bits = ((idx & 1u) ? PIN_SEL0 : 0u) |
+                            ((idx & 2u) ? PIN_SEL1 : 0u) |
+                            ((idx & 4u) ? PIN_SEL2 : 0u) |
+                            ((idx & 8u) ? PIN_SEL3 : 0u);
+        *gpclr0 = ALL_SEL_MASK & ~sel_bits;
+        *gpset0 = sel_bits;
+        spin_delay(12); /* >120 ns settle (>6 rclk cycles @ 50 MHz) */
+        raw[idx] = (uint8_t)((*gplev0 >> BBO_BYTE_SHIFT) & 0xFFu);
+    }
+
+    out->bid_px  = (uint32_t)raw[0]  | ((uint32_t)raw[1]  << 8) | ((uint32_t)raw[2]  << 16) | ((uint32_t)raw[3]  << 24);
+    out->bid_qty = (uint32_t)raw[4]  | ((uint32_t)raw[5]  << 8) | ((uint32_t)raw[6]  << 16) | ((uint32_t)raw[7]  << 24);
+    out->ask_px  = (uint32_t)raw[8]  | ((uint32_t)raw[9]  << 8) | ((uint32_t)raw[10] << 16) | ((uint32_t)raw[11] << 24);
+    out->ask_qty = (uint32_t)raw[12] | ((uint32_t)raw[13] << 8) | ((uint32_t)raw[14] << 16) | ((uint32_t)raw[15] << 24);
+}
+
+static void wait_for_clean_fpga_reset(void) {
+    bbo_snapshot_t cur;
+    read_fpga_bbo(&cur);
+    if (cur.bid_px != 0 || cur.bid_qty != 0 || cur.ask_px != 0 || cur.ask_qty != 0) {
+        printf("[!] FPGA holds previous book state (Bid=%u x %u, Ask=%u x %u).\n",
+               cur.bid_px, cur.bid_qty, cur.ask_px, cur.ask_qty);
+        printf("    Press KEY[0] on the DE10-Nano now to reset the Order Book...\n");
+        fflush(stdout);
+        while (cur.bid_px != 0 || cur.bid_qty != 0 || cur.ask_px != 0 || cur.ask_qty != 0) {
+            usleep(10000);
+            read_fpga_bbo(&cur);
+        }
+        /* Wait 5 ms after KEY[0] release so 32,768-cycle M10K clear (~655 us @ 50 MHz) finishes */
+        usleep(5000);
+        printf("[+] Reset detected & M10K tables cleared!\n");
+    }
+}
+
+static uint8_t *load_binary_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        perror("[FATAL] Could not open stimulus .itch file");
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || st.st_size <= 0) {
+        fclose(fp);
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, (size_t)st.st_size, fp);
+    fclose(fp);
+    *out_len = n;
+    return buf;
+}
+
+static int is_book_msg(uint8_t mtype) {
+    return (mtype == 'A' || mtype == 'F' || mtype == 'E' ||
+            mtype == 'C' || mtype == 'X' || mtype == 'D' || mtype == 'U');
+}
+
+/* Mode 1: Quick jumper-wire & pinout diagnostic using Packet #1 of stimulus */
+static int run_pincheck(const char *itch_path, int delay_loops) {
+    printf("=== DE10-Nano <-> Raspberry Pi 4B GPIO Wiring Self-Test ===\n");
+    uint32_t lev = *gplev0;
+    int afull = (lev & PIN_AFULL) ? 1 : 0;
+    int wfull = (lev & PIN_WFULL) ? 1 : 0;
+    printf("  Flow-control pins : w_almost_full=%d (expect 0), w_full=%d (expect 0)\n", afull, wfull);
+    if (afull || wfull) {
+        printf("  [WARN] Flow-control pin is HIGH! Check KEY[0] reset (LED[0] should be ON) and JP1 Pins 10 & 13.\n");
+    }
+
+    wait_for_clean_fpga_reset();
+
+    size_t len = 0;
+    uint8_t *buf = load_binary_file(itch_path, &len);
+    if (!buf) return 1;
+
+    /* Stream frames up to and including the 1st AAPL book event (Row 1: Ask 2999000 x 16) */
+    size_t pos = 0;
+    int book_sent = 0;
+    while (pos + 2 <= len && book_sent < 1) {
+        uint16_t mlen = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
+        if (pos + 2 + mlen > len) break;
+        uint8_t mtype   = buf[pos + 2];
+        uint16_t locate = ((uint16_t)buf[pos + 3] << 8) | buf[pos + 4];
+
+        for (size_t i = 0; i < (size_t)(2 + mlen); i++) {
+            clock_byte(buf[pos + i], delay_loops);
+        }
+        flush_w_pipe(delay_loops);
+        pos += 2 + mlen;
+
+        if (locate == 13 && is_book_msg(mtype)) {
+            book_sent++;
+        }
+    }
+    free(buf);
+
+    usleep(1000); /* Allow FPGA Order Book plenty of time to settle */
+    bbo_snapshot_t got;
+    read_fpga_bbo(&got);
+
+    printf("  Sent Event #1 ('A', AAPL) -> Read back BBO from FPGA:\n");
+    printf("    GOT : Bid = %u x %u | Ask = %u x %u\n", got.bid_px, got.bid_qty, got.ask_px, got.ask_qty);
+    printf("    EXP : Bid = 0 x 0 | Ask = 2999000 x 16\n");
+
+    if (got.bid_px == 0 && got.bid_qty == 0 && got.ask_px == 2999000 && got.ask_qty == 16) {
+        printf("  [PINCHECK PASS] All GPIO data, clock, select, and readout wires are working!\n");
+        printf("  (Press KEY[0] on DE10-Nano before running --verify or --burst.)\n");
+        return 0;
+    } else {
+        printf("  [PINCHECK FAIL] Mismatch detected — check jumper wires on JP1 Pins 1..28 and GND Pins 12 & 30.\n");
+        return 1;
+    }
+}
+
+/* Mode 2: Packet-by-packet silicon verification against data/golden_bbo.csv */
+static int run_verify(const char *itch_path, const char *csv_path, int delay_loops, int max_events) {
+    wait_for_clean_fpga_reset();
+
+    size_t len = 0;
+    uint8_t *buf = load_binary_file(itch_path, &len);
+    if (!buf) return 1;
+
+    FILE *fcsv = fopen(csv_path, "r");
+    if (!fcsv) {
+        perror("[FATAL] Could not open golden_bbo.csv");
+        free(buf);
+        return 1;
+    }
+
+    char line[256];
+    if (!fgets(line, sizeof(line), fcsv)) {
+        fclose(fcsv);
+        free(buf);
+        return 1;
+    }
+
+    printf("=== Hardware Silicon Verification vs %s ===\n", csv_path);
+    size_t pos = 0;
+    int verified = 0;
+    int mismatches = 0;
+
+    while (pos + 2 <= len && (max_events <= 0 || verified < max_events)) {
+        uint16_t mlen = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
+        if (pos + 2 + mlen > len) break;
+        uint8_t mtype   = buf[pos + 2];
+        uint16_t locate = ((uint16_t)buf[pos + 3] << 8) | buf[pos + 4];
+
+        for (size_t i = 0; i < (size_t)(2 + mlen); i++) {
+            while (*gplev0 & PIN_AFULL) {
+                flush_w_pipe(delay_loops);
+                while (*gplev0 & PIN_AFULL) {
+                }
+            }
+            clock_byte(buf[pos + i], delay_loops);
+        }
+        pos += 2 + mlen;
+
+        if (locate == 13 && is_book_msg(mtype)) {
+            flush_w_pipe(delay_loops);
+            /* Wait up to ~350 us in case a rare 8K BRAM Top-16 refill sweep runs */
+            spin_delay(300);
+            if (verified > 8000) {
+                /* Extra settle headroom around rare deep-book refill events */
+                usleep(300);
+            }
+
+            bbo_snapshot_t got;
+            read_fpga_bbo(&got);
+
+            unsigned long seq = 0;
+            char ctype = '?';
+            unsigned long long cref = 0;
+            unsigned int ebpx = 0, ebqty = 0, eapx = 0, aqty = 0;
+            if (!fgets(line, sizeof(line), fcsv) ||
+                sscanf(line, "%lu,%c,%llu,%u,%u,%u,%u",
+                       &seq, &ctype, &cref, &ebpx, &ebqty, &eapx, &aqty) != 7) {
+                printf("[ERROR] Unexpected EOF in golden_bbo.csv at event %d\n", verified + 1);
+                mismatches++;
+                break;
+            }
+
+            if (got.bid_px != ebpx || got.bid_qty != ebqty ||
+                got.ask_px != eapx || got.ask_qty != aqty) {
+                if (mismatches < 20) {
+                    printf("  [MISMATCH seq=%lu '%c' ref=%llu] GOT Bid=%u x %u, Ask=%u x %u | EXP Bid=%u x %u, Ask=%u x %u\n",
+                           seq, ctype, cref,
+                           got.bid_px, got.bid_qty, got.ask_px, got.ask_qty,
+                           ebpx, ebqty, eapx, aqty);
+                }
+                mismatches++;
+                if (mismatches >= 20) {
+                    printf("  [ABORT] Stopping after 20 mismatches.\n");
+                    break;
+                }
+            } else if (verified < 10) {
+                printf("  [Seq %lu | '%c' ref=%llu] Bid: %u x %u | Ask: %u x %u (OK)\n",
+                       seq, ctype, cref, got.bid_px, got.bid_qty, got.ask_px, got.ask_qty);
+            }
+
+            verified++;
+            if (verified % 10000 == 0) {
+                printf("  [PROGRESS] Verified %d hardware BBO events | Mismatches: %d\n", verified, mismatches);
+            }
+        }
+    }
+
+    fclose(fcsv);
+    free(buf);
+
+    printf("----------------------------------------------------------------\n");
+    printf("[SILICON VERIFY RESULT] Events: %d | Mismatches: %d | STATUS: %s\n",
+           verified, mismatches, (mismatches == 0 && verified > 0) ? "PASS" : "FAIL");
+    printf("----------------------------------------------------------------\n");
+    return (mismatches == 0) ? 0 : 1;
+}
+
+/* Mode 3: Full-speed RAM-preloaded line-rate burst + final BBO check */
+static int run_burst(const char *itch_path, const char *csv_path, int delay_loops) {
+    wait_for_clean_fpga_reset();
+
+    size_t len = 0;
+    uint8_t *buf = load_binary_file(itch_path, &len);
+    if (!buf) return 1;
+
+    /* Read final expected row from golden_bbo.csv */
+    unsigned long last_seq = 0;
+    unsigned int last_bpx = 0, last_bqty = 0, last_apx = 0, last_aqty = 0;
+    int have_last = 0;
+    FILE *fcsv = fopen(csv_path, "r");
+    if (fcsv) {
+        char line[256];
+        while (fgets(line, sizeof(line), fcsv)) {
+            char ct;
+            unsigned long long cr;
+            unsigned long sq;
+            unsigned int bp, bq, ap, aq;
+            if (sscanf(line, "%lu,%c,%llu,%u,%u,%u,%u", &sq, &ct, &cr, &bp, &bq, &ap, &aq) == 7) {
+                last_seq = sq; last_bpx = bp; last_bqty = bq; last_apx = ap; last_aqty = aq;
+                have_last = 1;
+            }
+        }
+        fclose(fcsv);
+    }
+
+    printf("=== High-Speed GPIO Burst Replay (%zu bytes preloaded in RAM) ===\n", len);
+    uint64_t afull_pauses = 0;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t0);
+
+    for (size_t i = 0; i < len; i++) {
+        if (*gplev0 & PIN_AFULL) {
+            flush_w_pipe(delay_loops);
+            afull_pauses++;
+            while (*gplev0 & PIN_AFULL) {
+            }
+        }
+        clock_byte(buf[i], delay_loops);
+    }
+    flush_w_pipe(delay_loops);
+
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
+    free(buf);
+
+    usleep(2000); /* Allow final event to drain */
+    bbo_snapshot_t final_bbo;
+    read_fpga_bbo(&final_bbo);
+
+    double elapsed_s = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+    double mb_per_s  = (len / (1024.0 * 1024.0)) / elapsed_s;
+    double mhz_eff   = (len / 1e6) / elapsed_s;
+
+    printf("  Bytes Streamed       : %zu bytes in %.4f s\n", len, elapsed_s);
+    printf("  Effective Wire Rate  : %.2f MHz (%.2f MB/s | %.2f Mbit/s)\n", mhz_eff, mb_per_s, mb_per_s * 8.0);
+    printf("  CDC Backpressure Hits: %llu w_almost_full pauses\n", (unsigned long long)afull_pauses);
+    printf("  Final Hardware BBO   : Bid = %u x %u | Ask = %u x %u\n",
+           final_bbo.bid_px, final_bbo.bid_qty, final_bbo.ask_px, final_bbo.ask_qty);
+
+    if (have_last) {
+        printf("  Expected (Seq %lu): Bid = %u x %u | Ask = %u x %u\n",
+               last_seq, last_bpx, last_bqty, last_apx, last_aqty);
+        int pass = (final_bbo.bid_px == last_bpx && final_bbo.bid_qty == last_bqty &&
+                    final_bbo.ask_px == last_apx && final_bbo.ask_qty == last_aqty);
+        printf("  FINAL STATE MATCH    : %s\n", pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *mode      = "burst";
+    const char *itch_path = "data/filtered_stimulus.itch";
+    const char *csv_path  = "data/golden_bbo.csv";
+    int delay_loops       = 6;
+    int max_events        = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--pincheck") == 0) {
+            mode = "pincheck";
+        } else if (strcmp(argv[i], "--verify") == 0) {
+            mode = "verify";
+        } else if (strcmp(argv[i], "--burst") == 0) {
+            mode = "burst";
+        } else if (strcmp(argv[i], "--itch") == 0 && i + 1 < argc) {
+            itch_path = argv[++i];
+        } else if (strcmp(argv[i], "--csv") == 0 && i + 1 < argc) {
+            csv_path = argv[++i];
+        } else if (strcmp(argv[i], "--delay-loops") == 0 && i + 1 < argc) {
+            delay_loops = atoi(argv[++i]);
+            if (delay_loops < 1) delay_loops = 1;
+        } else if (strcmp(argv[i], "--max-events") == 0 && i + 1 < argc) {
+            max_events = atoi(argv[++i]);
+        }
+    }
+
+    if (gpio_init() != 0) {
+        return 1;
+    }
+
+    if (strcmp(mode, "pincheck") == 0) {
+        return run_pincheck(itch_path, delay_loops);
+    } else if (strcmp(mode, "verify") == 0) {
+        return run_verify(itch_path, csv_path, delay_loops, max_events);
+    } else {
+        return run_burst(itch_path, csv_path, delay_loops);
+    }
+}
