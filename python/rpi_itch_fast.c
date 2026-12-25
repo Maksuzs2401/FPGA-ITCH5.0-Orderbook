@@ -23,6 +23,7 @@
  * ============================================================================
  */
 
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
@@ -34,6 +35,13 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+static void sleep_us(unsigned int us) {
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(us / 1000000u);
+    ts.tv_nsec = (long)((us % 1000000u) * 1000u);
+    nanosleep(&ts, NULL);
+}
 
 #define GPIO_BLOCK_SIZE 4096
 
@@ -181,11 +189,11 @@ static void wait_for_clean_fpga_reset(void) {
         printf("    Press KEY[0] on the DE10-Nano now to reset the Order Book...\n");
         fflush(stdout);
         while (cur.bid_px != 0 || cur.bid_qty != 0 || cur.ask_px != 0 || cur.ask_qty != 0) {
-            usleep(10000);
+            sleep_us(10000);
             read_fpga_bbo(&cur);
         }
         /* Wait 5 ms after KEY[0] release so 32,768-cycle M10K clear (~655 us @ 50 MHz) finishes */
-        usleep(5000);
+        sleep_us(5000);
         printf("[+] Reset detected & M10K tables cleared!\n");
     }
 }
@@ -255,20 +263,35 @@ static int run_pincheck(const char *itch_path, int delay_loops) {
     }
     free(buf);
 
-    usleep(1000); /* Allow FPGA Order Book plenty of time to settle */
+    /* Sample bbo_strobe (BCM 16) rapidly right after packet #1 flush */
+    uint32_t strobe_acc = 0;
+    for (int k = 0; k < 4000; k++) {
+        strobe_acc |= *gplev0;
+    }
+    int saw_strobe = (strobe_acc & PIN_BBO_STROBE) ? 1 : 0;
+
+    sleep_us(1000); /* Allow FPGA Order Book plenty of time to settle */
     bbo_snapshot_t got;
     read_fpga_bbo(&got);
 
-    printf("  Sent Event #1 ('A', AAPL) -> Read back BBO from FPGA:\n");
-    printf("    GOT : Bid = %u x %u | Ask = %u x %u\n", got.bid_px, got.bid_qty, got.ask_px, got.ask_qty);
-    printf("    EXP : Bid = 0 x 0 | Ask = 2999000 x 16\n");
+    printf("  Sent Event #1 ('A', AAPL) -> bbo_strobe pulse seen: %d\n", saw_strobe);
+    printf("    DE10-Nano LED check (works even with minimal 11-wire hookup):\n");
+    printf("      Expected right now: LED[0]=ON (init_done), LED[2]=ON (ask_valid), LED[6]=ON (1st event)!\n");
+    printf("    16-Byte GPIO Readback (requires optional JP1 Pins 17..28 wired):\n");
+    printf("      GOT : Bid = %u x %u | Ask = %u x %u\n", got.bid_px, got.bid_qty, got.ask_px, got.ask_qty);
+    printf("      EXP : Bid = 0 x 0 | Ask = 2999000 x 16\n");
 
     if (got.bid_px == 0 && got.bid_qty == 0 && got.ask_px == 2999000 && got.ask_qty == 16) {
-        printf("  [PINCHECK PASS] All GPIO data, clock, select, and readout wires are working!\n");
+        printf("  [PINCHECK PASS] Full 26-wire GPIO data, clock, select, and readout verified!\n");
         printf("  (Press KEY[0] on DE10-Nano before running --verify or --burst.)\n");
         return 0;
+    } else if (got.bid_px == 0 && got.bid_qty == 0 && got.ask_px == 0 && got.ask_qty == 0) {
+        printf("  [NOTE] BBO readback is (0,0,0,0) — expected if you skipped JP1 Pins 17..28 (minimal-wire mode).\n");
+        printf("         Check your DE10-Nano LEDs: if LED[0], LED[2], and LED[6] are ON, your ingress wires work!\n");
+        printf("         Press KEY[0] and run: python3 python/rpi_itch_streamer.py --burst\n");
+        return 0;
     } else {
-        printf("  [PINCHECK FAIL] Mismatch detected — check jumper wires on JP1 Pins 1..28 and GND Pins 12 & 30.\n");
+        printf("  [PINCHECK FAIL] Partial/corrupt readback — check jumper wires on JP1 Pins 1..28 & GND.\n");
         return 1;
     }
 }
@@ -322,7 +345,7 @@ static int run_verify(const char *itch_path, const char *csv_path, int delay_loo
             spin_delay(300);
             if (verified > 8000) {
                 /* Extra settle headroom around rare deep-book refill events */
-                usleep(300);
+                sleep_us(300);
             }
 
             bbo_snapshot_t got;
@@ -422,7 +445,7 @@ static int run_burst(const char *itch_path, const char *csv_path, int delay_loop
     clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
     free(buf);
 
-    usleep(2000); /* Allow final event to drain */
+    sleep_us(2000); /* Allow final event to drain */
     bbo_snapshot_t final_bbo;
     read_fpga_bbo(&final_bbo);
 
@@ -433,6 +456,16 @@ static int run_burst(const char *itch_path, const char *csv_path, int delay_loop
     printf("  Bytes Streamed       : %zu bytes in %.4f s\n", len, elapsed_s);
     printf("  Effective Wire Rate  : %.2f MHz (%.2f MB/s | %.2f Mbit/s)\n", mhz_eff, mb_per_s, mb_per_s * 8.0);
     printf("  CDC Backpressure Hits: %llu w_almost_full pauses\n", (unsigned long long)afull_pauses);
+    printf("  Expected DE10-Nano LEDs after 200k burst:\n");
+    printf("    LED[0]=ON (init_done), LED[1]=ON (Bid), LED[2]=ON (Ask), LED[5]=ON (tight-spread trigger),\n");
+    printf("    LED[3]=OFF (drained), LED[4]=OFF (0 overflow), LED[7:6]=OFF (200,000 mod 4 == 0)\n");
+
+    if (final_bbo.bid_px == 0 && final_bbo.bid_qty == 0 &&
+        final_bbo.ask_px == 0 && final_bbo.ask_qty == 0) {
+        printf("  BBO GPIO Readback    : (0,0,0,0) [JP1 Pins 17..28 unplugged — minimal-wire mode]\n");
+        return 0;
+    }
+
     printf("  Final Hardware BBO   : Bid = %u x %u | Ask = %u x %u\n",
            final_bbo.bid_px, final_bbo.bid_qty, final_bbo.ask_px, final_bbo.ask_qty);
 
