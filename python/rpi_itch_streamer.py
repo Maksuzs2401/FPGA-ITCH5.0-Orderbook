@@ -119,6 +119,12 @@ class PiGpioMem:
         self._w32(GPSET0_BYTE, PIN_WCLK)
         self._w32(GPCLR0_BYTE, PIN_WCLK)
 
+    def release_wclk_reset(self) -> None:
+        self._w32(GPCLR0_BYTE, DATA_MASK | PIN_WEN | PIN_WCLK)
+        for _ in range(8):
+            self._w32(GPSET0_BYTE, PIN_WCLK)
+            self._w32(GPCLR0_BYTE, PIN_WCLK)
+
     def flush_w_pipe(self) -> None:
         self._w32(GPCLR0_BYTE, DATA_MASK | PIN_WEN | PIN_WCLK)
         self._w32(GPSET0_BYTE, PIN_WCLK)
@@ -147,6 +153,7 @@ def pure_python_fallback(args) -> int:
         while any(gpio.read_bbo()):
             time.sleep(0.01)
         time.sleep(0.005)
+    gpio.release_wclk_reset()
 
     with open(args.itch, "rb") as f:
         data = f.read()

@@ -148,6 +148,22 @@ static inline void clock_byte(uint8_t b, int delay_loops) {
 }
 
 /*
+ * Send 8 idle wclk pulses (with gpio_w_en = 0) before streaming Byte 0 so the
+ * FPGA's 2-FF wclk reset synchronizer (wrst_meta_n -> wrst_n) exits reset
+ * cleanly after KEY[0] is pressed without swallowing the first 2-byte ITCH
+ * length header!
+ */
+static void release_wclk_reset(int delay_loops) {
+    *gpclr0 = DATA_MASK | PIN_WEN | PIN_WCLK;
+    spin_delay(delay_loops);
+    for (int i = 0; i < 8; i++) {
+        *gpset0 = PIN_WCLK;
+        spin_delay(delay_loops);
+        *gpclr0 = PIN_WCLK;
+        spin_delay(delay_loops);
+    }
+}
+/*
  * Flush the 1-stage input boundary register (w_en_r, w_data_r) in itch_bbo_top
  * into async_fifo while returning w_en_r cleanly to 0.
  */
@@ -237,6 +253,7 @@ static int run_pincheck(const char *itch_path, int delay_loops) {
     }
 
     wait_for_clean_fpga_reset();
+    release_wclk_reset(delay_loops);
 
     size_t len = 0;
     uint8_t *buf = load_binary_file(itch_path, &len);
@@ -299,6 +316,7 @@ static int run_pincheck(const char *itch_path, int delay_loops) {
 /* Mode 2: Packet-by-packet silicon verification against data/golden_bbo.csv */
 static int run_verify(const char *itch_path, const char *csv_path, int delay_loops, int max_events) {
     wait_for_clean_fpga_reset();
+    release_wclk_reset(delay_loops);
 
     size_t len = 0;
     uint8_t *buf = load_binary_file(itch_path, &len);
@@ -401,6 +419,7 @@ static int run_verify(const char *itch_path, const char *csv_path, int delay_loo
 /* Mode 3: Full-speed RAM-preloaded line-rate burst + final BBO check */
 static int run_burst(const char *itch_path, const char *csv_path, int delay_loops) {
     wait_for_clean_fpga_reset();
+    release_wclk_reset(delay_loops);
 
     size_t len = 0;
     uint8_t *buf = load_binary_file(itch_path, &len);
