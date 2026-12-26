@@ -191,7 +191,7 @@ def pure_python_fallback(args) -> int:
                     if gpio.almost_full():
                         gpio.flush_w_pipe()
                         while gpio.almost_full():
-                            pass
+                            gpio.flush_w_pipe()
                     gpio.clock_byte(b)
                 pos += 2 + mlen
                 if loc == 13 and mtype in BOOK_TYPES:
@@ -214,7 +214,7 @@ def pure_python_fallback(args) -> int:
         if gpio.almost_full():
             gpio.flush_w_pipe()
             while gpio.almost_full():
-                pass
+                gpio.flush_w_pipe()
         gpio.clock_byte(b)
     gpio.flush_w_pipe()
     dt = time.perf_counter() - t0

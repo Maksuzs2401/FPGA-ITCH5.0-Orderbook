@@ -348,9 +348,12 @@ static int run_verify(const char *itch_path, const char *csv_path, int delay_loo
         uint16_t locate = ((uint16_t)buf[pos + 3] << 8) | buf[pos + 4];
 
         for (size_t i = 0; i < (size_t)(2 + mlen); i++) {
-            while (*gplev0 & PIN_AFULL) {
+            if (*gplev0 & PIN_AFULL) {
                 flush_w_pipe(delay_loops);
                 while (*gplev0 & PIN_AFULL) {
+                    /* Keep idle wclk ticking (w_en=0) so async_fifo's wclk-domain
+                     * 2-FF g_rptr_sync & w_almost_full FF can update to 0! */
+                    flush_w_pipe(delay_loops);
                 }
             }
             clock_byte(buf[pos + i], delay_loops);
@@ -455,6 +458,9 @@ static int run_burst(const char *itch_path, const char *csv_path, int delay_loop
             flush_w_pipe(delay_loops);
             afull_pauses++;
             while (*gplev0 & PIN_AFULL) {
+                /* Keep idle wclk ticking (w_en=0) so async_fifo's wclk-domain
+                 * 2-FF g_rptr_sync & w_almost_full FF can update to 0! */
+                flush_w_pipe(delay_loops);
             }
         }
         clock_byte(buf[i], delay_loops);
