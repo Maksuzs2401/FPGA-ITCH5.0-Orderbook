@@ -176,16 +176,26 @@ static inline void flush_w_pipe(int delay_loops) {
     spin_delay(delay_loops);
 }
 
+static inline uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline void set_bbo_sel(uint32_t idx) {
+    uint32_t sel_bits = ((idx & 1u) ? PIN_SEL0 : 0u) |
+                        ((idx & 2u) ? PIN_SEL1 : 0u) |
+                        ((idx & 4u) ? PIN_SEL2 : 0u) |
+                        ((idx & 8u) ? PIN_SEL3 : 0u);
+    *gpclr0 = ALL_SEL_MASK & ~sel_bits;
+    *gpset0 = sel_bits;
+}
+
 /* Read all 16 bytes of {bid_px, bid_qty, ask_px, ask_qty} from FPGA mux */
 static void read_fpga_bbo(bbo_snapshot_t *out) {
     uint8_t raw[16];
     for (uint32_t idx = 0; idx < 16; idx++) {
-        uint32_t sel_bits = ((idx & 1u) ? PIN_SEL0 : 0u) |
-                            ((idx & 2u) ? PIN_SEL1 : 0u) |
-                            ((idx & 4u) ? PIN_SEL2 : 0u) |
-                            ((idx & 8u) ? PIN_SEL3 : 0u);
-        *gpclr0 = ALL_SEL_MASK & ~sel_bits;
-        *gpset0 = sel_bits;
+        set_bbo_sel(idx);
         spin_delay(12); /* >120 ns settle (>6 rclk cycles @ 50 MHz) */
         raw[idx] = (uint8_t)((*gplev0 >> BBO_BYTE_SHIFT) & 0xFFu);
     }
@@ -505,6 +515,222 @@ static int run_burst(const char *itch_path, const char *csv_path, int delay_loop
     return 0;
 }
 
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+/*
+ * Mode 4: Physical Wire-to-Wire Tick-to-BBO Latency Benchmark
+ *
+ * Pre-selects a changing BBO byte on bbo_sel[3:0] before sending each BBO-moving
+ * ITCH packet, timestamps the exact rising wclk edge that flushes the final byte
+ * of the packet into async_fifo, and spin-polls bbo_byte[7:0] until the new BBO
+ * byte appears on the physical GPIO pins.
+ */
+static int run_latency(const char *itch_path, const char *csv_path, int delay_loops, int max_events) {
+    if (max_events <= 0) max_events = 25000;
+
+    wait_for_clean_fpga_reset();
+    release_wclk_reset(delay_loops);
+
+    size_t len = 0;
+    uint8_t *buf = load_binary_file(itch_path, &len);
+    if (!buf) return 1;
+
+    FILE *fcsv = fopen(csv_path, "r");
+    if (!fcsv) {
+        perror("[FATAL] Could not open golden_bbo.csv");
+        free(buf);
+        return 1;
+    }
+
+    char line[256];
+    if (!fgets(line, sizeof(line), fcsv)) {
+        fclose(fcsv);
+        free(buf);
+        return 1;
+    }
+
+    /* Calibrate vDSO clock_gettime(CLOCK_MONOTONIC) call overhead */
+    uint64_t cal_t0 = now_ns();
+    for (int i = 0; i < 2000; i++) {
+        (void)now_ns();
+    }
+    uint64_t timer_overhead_ns = (now_ns() - cal_t0) / 2000ULL;
+
+    uint64_t *samples = (uint64_t *)malloc((size_t)max_events * sizeof(uint64_t));
+    if (!samples) {
+        fclose(fcsv);
+        free(buf);
+        return 1;
+    }
+
+    printf("=== Physical Wire-to-Wire Tick-to-BBO Latency Profiler ===\n");
+    printf("  Timer Overhead Calibrated : %llu ns (subtracted from raw round-trip)\n",
+           (unsigned long long)timer_overhead_ns);
+    printf("  Events to Stream          : %d AAPL book updates\n", max_events);
+
+    uint8_t prev_raw[16];
+    memset(prev_raw, 0, sizeof(prev_raw));
+
+    size_t pos        = 0;
+    int processed     = 0;
+    int sample_cnt    = 0;
+    int timeouts      = 0;
+    int mismatches    = 0;
+
+    while (pos + 2 <= len && processed < max_events) {
+        uint16_t mlen = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
+        if (pos + 2 + mlen > len) break;
+        size_t frame_bytes = (size_t)(2 + mlen);
+        uint8_t mtype      = buf[pos + 2];
+        uint16_t locate    = ((uint16_t)buf[pos + 3] << 8) | buf[pos + 4];
+
+        if (!(locate == 13 && is_book_msg(mtype))) {
+            /* Non-book frame (e.g. 'R' Stock Directory): stream normally */
+            for (size_t i = 0; i < frame_bytes; i++) {
+                clock_byte(buf[pos + i], delay_loops);
+            }
+            flush_w_pipe(delay_loops);
+            pos += frame_bytes;
+            continue;
+        }
+
+        unsigned long seq = 0;
+        char ctype = '?';
+        unsigned long long cref = 0;
+        unsigned int ebpx = 0, ebqty = 0, eapx = 0, eaqty = 0;
+        if (!fgets(line, sizeof(line), fcsv) ||
+            sscanf(line, "%lu,%c,%llu,%u,%u,%u,%u",
+                   &seq, &ctype, &cref, &ebpx, &ebqty, &eapx, &eaqty) != 7) {
+            break;
+        }
+
+        uint8_t exp_raw[16];
+        exp_raw[0]  = (uint8_t)(ebpx & 0xFFu);         exp_raw[1]  = (uint8_t)((ebpx >> 8) & 0xFFu);
+        exp_raw[2]  = (uint8_t)((ebpx >> 16) & 0xFFu); exp_raw[3]  = (uint8_t)((ebpx >> 24) & 0xFFu);
+        exp_raw[4]  = (uint8_t)(ebqty & 0xFFu);        exp_raw[5]  = (uint8_t)((ebqty >> 8) & 0xFFu);
+        exp_raw[6]  = (uint8_t)((ebqty >> 16) & 0xFFu);exp_raw[7]  = (uint8_t)((ebqty >> 24) & 0xFFu);
+        exp_raw[8]  = (uint8_t)(eapx & 0xFFu);         exp_raw[9]  = (uint8_t)((eapx >> 8) & 0xFFu);
+        exp_raw[10] = (uint8_t)((eapx >> 16) & 0xFFu); exp_raw[11] = (uint8_t)((eapx >> 24) & 0xFFu);
+        exp_raw[12] = (uint8_t)(eaqty & 0xFFu);        exp_raw[13] = (uint8_t)((eaqty >> 8) & 0xFFu);
+        exp_raw[14] = (uint8_t)((eaqty >> 16) & 0xFFu);exp_raw[15] = (uint8_t)((eaqty >> 24) & 0xFFu);
+
+        int chg_idx = -1;
+        for (int k = 0; k < 16; k++) {
+            if (exp_raw[k] != prev_raw[k]) {
+                chg_idx = k;
+                break;
+            }
+        }
+
+        if (chg_idx >= 0) {
+            /* Pre-point FPGA readout mux to the byte that will transition */
+            set_bbo_sel((uint32_t)chg_idx);
+            spin_delay(12);
+
+            /* Clock all bytes of the ITCH frame into itch_bbo_top */
+            for (size_t i = 0; i < frame_bytes; i++) {
+                clock_byte(buf[pos + i], delay_loops);
+            }
+
+            /* Final flush edge pushes last packet byte into async_fifo -> START TIMER */
+            *gpclr0 = DATA_MASK | PIN_WEN | PIN_WCLK;
+            spin_delay(delay_loops);
+            uint8_t target_byte = exp_raw[chg_idx];
+            *gpset0 = PIN_WCLK;
+            uint64_t t0 = now_ns();
+
+            /* Poll physical bbo_byte[7:0] pins until FPGA outputs updated BBO */
+            int guard = 0;
+            while ((((*gplev0) >> BBO_BYTE_SHIFT) & 0xFFu) != target_byte && guard < 200000) {
+                guard++;
+            }
+            uint64_t t1 = now_ns();
+            *gpclr0 = PIN_WCLK;
+
+            if (guard < 200000) {
+                uint64_t dt = (t1 > t0) ? (t1 - t0) : 0ULL;
+                dt = (dt > timer_overhead_ns) ? (dt - timer_overhead_ns) : 10ULL;
+                /* Filter out obvious Linux OS preemption spikes (>500 us) from pure fast-path stats if needed,
+                 * but keep real hardware distribution transparent up to p99.9 */
+                samples[sample_cnt++] = dt;
+            } else {
+                timeouts++;
+            }
+        } else {
+            /* Deep-book update (BBO unchanged): stream & wait for FPGA to process */
+            for (size_t i = 0; i < frame_bytes; i++) {
+                clock_byte(buf[pos + i], delay_loops);
+            }
+            flush_w_pipe(delay_loops);
+            spin_delay(60);
+        }
+
+        /* Verify full 128-bit BBO integrity after settle */
+        spin_delay(40);
+        bbo_snapshot_t got;
+        read_fpga_bbo(&got);
+        if (got.bid_px != ebpx || got.bid_qty != ebqty ||
+            got.ask_px != eapx || got.ask_qty != eaqty) {
+            /* Give extra 350 us in case a deep 8K BRAM refill is still finishing */
+            sleep_us(400);
+            read_fpga_bbo(&got);
+            if (got.bid_px != ebpx || got.bid_qty != ebqty ||
+                got.ask_px != eapx || got.ask_qty != eaqty) {
+                mismatches++;
+                if (mismatches <= 5) {
+                    printf("  [MISMATCH seq=%lu] GOT (%u,%u,%u,%u) != EXP (%u,%u,%u,%u)\n",
+                           seq, got.bid_px, got.bid_qty, got.ask_px, got.ask_qty,
+                           ebpx, ebqty, eapx, eaqty);
+                }
+            }
+        }
+
+        memcpy(prev_raw, exp_raw, sizeof(prev_raw));
+        pos += frame_bytes;
+        processed++;
+    }
+
+    fclose(fcsv);
+    free(buf);
+
+    if (sample_cnt > 0) {
+        qsort(samples, (size_t)sample_cnt, sizeof(uint64_t), cmp_u64);
+        uint64_t sum = 0;
+        for (int i = 0; i < sample_cnt; i++) sum += samples[i];
+        double mean  = (double)sum / (double)sample_cnt;
+        uint64_t min = samples[0];
+        uint64_t p50 = samples[sample_cnt / 2];
+        uint64_t p90 = samples[(sample_cnt * 90) / 100];
+        uint64_t p99 = samples[(sample_cnt * 99) / 100];
+        uint64_t max = samples[sample_cnt - 1];
+
+        printf("----------------------------------------------------------------\n");
+        printf("[HARDWARE WIRE-TO-WIRE TICK-TO-BBO LATENCY (@ 50 MHz PIN_V11)]\n");
+        printf("  Events Verified        : %d / %d (BBO Mismatches: %d, Timeouts: %d)\n",
+               processed, max_events, mismatches, timeouts);
+        printf("  BBO Transitions Timed  : %d live wire-to-wire measurements\n", sample_cnt);
+        printf("  Min Round-Trip Latency : %llu ns (%.3f us)\n", (unsigned long long)min, min / 1000.0);
+        printf("  p50 (Median) Latency   : %llu ns (%.3f us)\n", (unsigned long long)p50, p50 / 1000.0);
+        printf("  Mean Latency           : %.1f ns (%.3f us)\n", mean, mean / 1000.0);
+        printf("  p90 Latency            : %llu ns (%.3f us)\n", (unsigned long long)p90, p90 / 1000.0);
+        printf("  p99 Latency            : %llu ns (%.3f us)\n", (unsigned long long)p99, p99 / 1000.0);
+        printf("  Max Latency (w/ OS/BRAM): %llu ns (%.3f us)\n", (unsigned long long)max, max / 1000.0);
+        printf("  --------------------------------------------------------------\n");
+        printf("  Note: Includes RPi GPIO out -> Jumper Wire -> 2-FF Gray CDC ->\n");
+        printf("        ITCH 5.0 Parser -> M10K Order Book -> BBO Mux -> RPi GPIO in.\n");
+        printf("        (Pure internal FPGA core latency from RTL sim: 11 clks min =\n");
+        printf("         220 ns @ 50 MHz / 110 ns @ 100 MHz; 16.8 clks avg = 168 ns @ 100 MHz)\n");
+        printf("----------------------------------------------------------------\n");
+    }
+
+    free(samples);
+    return (mismatches == 0) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *mode      = "burst";
     const char *itch_path = "data/filtered_stimulus.itch";
@@ -517,6 +743,8 @@ int main(int argc, char **argv) {
             mode = "pincheck";
         } else if (strcmp(argv[i], "--verify") == 0) {
             mode = "verify";
+        } else if (strcmp(argv[i], "--latency") == 0) {
+            mode = "latency";
         } else if (strcmp(argv[i], "--burst") == 0) {
             mode = "burst";
         } else if (strcmp(argv[i], "--itch") == 0 && i + 1 < argc) {
@@ -539,6 +767,8 @@ int main(int argc, char **argv) {
         return run_pincheck(itch_path, delay_loops);
     } else if (strcmp(mode, "verify") == 0) {
         return run_verify(itch_path, csv_path, delay_loops, max_events);
+    } else if (strcmp(mode, "latency") == 0) {
+        return run_latency(itch_path, csv_path, delay_loops, max_events);
     } else {
         return run_burst(itch_path, csv_path, delay_loops);
     }

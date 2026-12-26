@@ -75,6 +75,10 @@ def try_run_native_c(args) -> int:
         cmd.append("--verify")
         if args.max_events > 0:
             cmd.extend(["--max-events", str(args.max_events)])
+    elif args.latency:
+        cmd.append("--latency")
+        if args.max_events > 0:
+            cmd.extend(["--max-events", str(args.max_events)])
     else:
         cmd.append("--burst")
 
@@ -228,6 +232,7 @@ def main() -> int:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--pincheck", action="store_true", help="Test GPIO wiring on Event #1 (Ask=2999000 x 16)")
     mode.add_argument("--verify", action="store_true", help="Verify FPGA BBO event-by-event against golden_bbo.csv")
+    mode.add_argument("--latency", action="store_true", help="Measure physical wire-to-wire tick-to-BBO latency (ns)")
     mode.add_argument("--burst", action="store_true", help="Full-speed RAM burst benchmark (default)")
     ap.add_argument("--itch", default="data/filtered_stimulus.itch", help="Path to framed binary .itch stimulus")
     ap.add_argument("--csv", default="data/golden_bbo.csv", help="Path to golden_bbo.csv")
