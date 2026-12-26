@@ -120,12 +120,18 @@ module layer_1 #(
     logic [ASK_IDX_BITS-1:0] ask_waddr_r, ask_raddr_r;
     logic [LVL_ENTRY_W-1:0]  ask_wdata_r, ask_ram_q, ask_rdata;
 
+    // Pre-computed Knuth-R home-bucket pipeline registers (computed 1 cycle early from *_ram_q!)
+    logic [ORD_IDX_BITS-1:0] ord_r_home_r;
+    logic [BID_IDX_BITS-1:0] bid_r_home_r;
+    logic [ASK_IDX_BITS-1:0] ask_r_home_r;
+
     always_ff @(posedge clk) begin
         if (ord_we_r) ord_mem[ord_waddr_r] <= ord_wdata_r;
         ord_ram_q <= ord_mem[ord_raddr_r];
     end
     always_ff @(posedge clk) begin
-        ord_rdata <= ord_ram_q;
+        ord_rdata    <= ord_ram_q;
+        ord_r_home_r <= hash_ord(ord_ram_q[ORD_SHARES_W + 32 +: 32]);
     end
 
     always_ff @(posedge clk) begin
@@ -133,7 +139,8 @@ module layer_1 #(
         bid_ram_q <= bid_mem[bid_raddr_r];
     end
     always_ff @(posedge clk) begin
-        bid_rdata <= bid_ram_q;
+        bid_rdata    <= bid_ram_q;
+        bid_r_home_r <= hash_bid(bid_ram_q[63:32]);
     end
 
     always_ff @(posedge clk) begin
@@ -141,7 +148,8 @@ module layer_1 #(
         ask_ram_q <= ask_mem[ask_raddr_r];
     end
     always_ff @(posedge clk) begin
-        ask_rdata <= ask_ram_q;
+        ask_rdata    <= ask_ram_q;
+        ask_r_home_r <= hash_ask(ask_ram_q[63:32]);
     end
 
     // Unpacked fabric pipeline read fields
@@ -234,7 +242,9 @@ module layer_1 #(
     logic [TOP_K-1:0]        top_valid_r;
     logic [TOP_K-1:0]        top_eq_r;
     logic [TOP_K-1:0]        top_better_r;
+    logic                    top_any_hit_r;
     logic                    top_qual_r;
+    logic                    top_qty_nz_r;
     logic [31:0]             top_px_r;
     logic [31:0]             top_qty_r;
 
@@ -252,21 +262,25 @@ module layer_1 #(
     assign partial_rem_sh    = ord_r_sh - req_sh;
     assign removed_ord_sh    = is_partial_reduce ? req_sh : ord_r_sh;
 
-    logic [ORD_IDX_BITS-1:0] ord_del_home, ord_d_home, ord_d_hole;
-    logic [BID_IDX_BITS-1:0] bid_del_home, bid_d_home, bid_d_hole;
-    logic [ASK_IDX_BITS-1:0] ask_del_home, ask_d_home, ask_d_hole;
+    logic [ORD_IDX_BITS-1:0] ord_d_home, ord_d_hole;
+    logic [BID_IDX_BITS-1:0] bid_d_home, bid_d_hole;
+    logic [ASK_IDX_BITS-1:0] ask_d_home, ask_d_hole;
 
-    assign ord_del_home = hash_ord(ord_r_tag);
-    assign ord_d_home   = ord_idx - ord_del_home;
-    assign ord_d_hole   = ord_idx - ord_hole;
+    assign ord_d_home = ord_idx - ord_r_home_r;
+    assign ord_d_hole = ord_idx - ord_hole;
 
-    assign bid_del_home = hash_bid(bid_r_px);
-    assign bid_d_home   = bid_idx - bid_del_home;
-    assign bid_d_hole   = bid_idx - bid_hole;
+    assign bid_d_home = bid_idx - bid_r_home_r;
+    assign bid_d_hole = bid_idx - bid_hole;
 
-    assign ask_del_home = hash_ask(ask_r_px);
-    assign ask_d_home   = ask_idx - ask_del_home;
-    assign ask_d_hole   = ask_idx - ask_hole;
+    assign ask_d_home = ask_idx - ask_r_home_r;
+    assign ask_d_hole = ask_idx - ask_hole;
+
+    // Pre-computed level quantities (independent of 32-bit price-equality compares!)
+    logic [31:0] bid_add_qty, ask_add_qty, bid_sub_qty, ask_sub_qty;
+    assign bid_add_qty = (bid_r_val ? bid_r_qty : 32'd0) + lvl_delta;
+    assign ask_add_qty = (ask_r_val ? ask_r_qty : 32'd0) + lvl_delta;
+    assign bid_sub_qty = (bid_r_qty > lvl_delta) ? (bid_r_qty - lvl_delta) : 32'd0;
+    assign ask_sub_qty = (ask_r_qty > lvl_delta) ? (ask_r_qty - lvl_delta) : 32'd0;
 
     // Parallel OP_ADD / OP_REPLACE-Phase-B completion flags
     logic par_ord_hit, par_lvl_hit;
@@ -276,17 +290,23 @@ module layer_1 #(
                          (!lvl_side ? (!bid_r_val || (bid_r_px == lvl_px) || (bid_probes == {BID_IDX_BITS{1'b1}}))
                                     : (!ask_r_val || (ask_r_px == lvl_px) || (ask_probes == {ASK_IDX_BITS{1'b1}})));
 
-    // Prefix-OR over 1-bit top_eq_r flags (zero 32-bit comparators!)
+    // Local 1-LUT per-slot shift flag (replaces 16-stage serial ripple-OR chain!)
+    // Because Top-K ladders are strictly sorted, slot k is >= hit_idx iff (eq[k] | better[k]).
     logic [TOP_K-1:0] top_hit_ge;
-    logic             top_any_hit;
+    assign top_hit_ge = top_eq_r | top_better_r;
 
-    always_comb begin : prefix_hit_comb
+    // Combinational hit detect in S_TOP_PREP -> registered into 1-bit top_any_hit_r
+    logic prep_any_hit;
+    always_comb begin : prep_hit_comb
         integer k;
-        top_hit_ge[0] = top_eq_r[0];
-        for (k = 1; k < TOP_K; k = k + 1) begin
-            top_hit_ge[k] = top_hit_ge[k - 1] | top_eq_r[k];
+        prep_any_hit = 1'b0;
+        for (k = 0; k < TOP_K; k = k + 1) begin
+            if (!lvl_side) begin
+                if ((k < bid_top_cnt) && (bid_top_px[k] == lvl_px)) prep_any_hit = 1'b1;
+            end else begin
+                if ((k < ask_top_cnt) && (ask_top_px[k] == lvl_px)) prep_any_hit = 1'b1;
+            end
         end
-        top_any_hit = top_hit_ge[TOP_K - 1];
     end
 
     // =========================================================================
@@ -349,7 +369,9 @@ module layer_1 #(
             top_valid_r      <= {TOP_K{1'b0}};
             top_eq_r         <= {TOP_K{1'b0}};
             top_better_r     <= {TOP_K{1'b0}};
+            top_any_hit_r    <= 1'b0;
             top_qual_r       <= 1'b0;
+            top_qty_nz_r     <= 1'b0;
             top_px_r         <= 32'd0;
             top_qty_r        <= 32'd0;
             bbo_valid        <= 1'b0;
@@ -465,12 +487,12 @@ module layer_1 #(
                 end
 
                 S_PAR_PROBE: begin
-                    // Arm 1: Order M10K Bank
+                    // Arm 1: Order M10K Bank (decouple 32b tag-compare from 105-FF waddr/wdata enable!)
                     if (!par_ord_done) begin
+                        ord_waddr_r <= ord_idx;
+                        ord_wdata_r <= {1'b1, req_side, req_tag, req_px, req_sh};
                         if (!ord_r_val || (ord_r_tag == req_tag)) begin
                             ord_we_r     <= 1'b1;
-                            ord_waddr_r  <= ord_idx;
-                            ord_wdata_r  <= {1'b1, req_side, req_tag, req_px, req_sh};
                             par_ord_done <= 1'b1;
                         end else if (ord_probes == {ORD_IDX_BITS{1'b1}}) begin
                             par_ord_done <= 1'b1;
@@ -481,21 +503,18 @@ module layer_1 #(
                         end
                     end
 
-                    // Arm 2: Price-Level M10K Bank (runs concurrently with Arm 1!)
+                    // Arm 2: Price-Level M10K Bank (decouple 32b px-compare from upd_lvl_qty/wdata enable!)
                     if (!par_lvl_done) begin
+                        upd_lvl_qty <= !lvl_side ? bid_add_qty : ask_add_qty;
                         if (!lvl_side) begin
+                            bid_waddr_r <= bid_idx;
+                            bid_wdata_r <= {1'b1, lvl_px, bid_add_qty};
                             if (!bid_r_val) begin
                                 bid_we_r     <= 1'b1;
-                                bid_waddr_r  <= bid_idx;
-                                bid_wdata_r  <= {1'b1, lvl_px, lvl_delta};
                                 bid_lvl_cnt  <= bid_lvl_cnt + 1'b1;
-                                upd_lvl_qty  <= lvl_delta;
                                 par_lvl_done <= 1'b1;
                             end else if (bid_r_px == lvl_px) begin
                                 bid_we_r     <= 1'b1;
-                                bid_waddr_r  <= bid_idx;
-                                bid_wdata_r  <= {1'b1, lvl_px, bid_r_qty + lvl_delta};
-                                upd_lvl_qty  <= bid_r_qty + lvl_delta;
                                 par_lvl_done <= 1'b1;
                             end else if (bid_probes == {BID_IDX_BITS{1'b1}}) begin
                                 par_lvl_done <= 1'b1;
@@ -505,18 +524,14 @@ module layer_1 #(
                                 bid_probes  <= bid_probes + 1'b1;
                             end
                         end else begin
+                            ask_waddr_r <= ask_idx;
+                            ask_wdata_r <= {1'b1, lvl_px, ask_add_qty};
                             if (!ask_r_val) begin
                                 ask_we_r     <= 1'b1;
-                                ask_waddr_r  <= ask_idx;
-                                ask_wdata_r  <= {1'b1, lvl_px, lvl_delta};
                                 ask_lvl_cnt  <= ask_lvl_cnt + 1'b1;
-                                upd_lvl_qty  <= lvl_delta;
                                 par_lvl_done <= 1'b1;
                             end else if (ask_r_px == lvl_px) begin
                                 ask_we_r     <= 1'b1;
-                                ask_waddr_r  <= ask_idx;
-                                ask_wdata_r  <= {1'b1, lvl_px, ask_r_qty + lvl_delta};
-                                upd_lvl_qty  <= ask_r_qty + lvl_delta;
                                 par_lvl_done <= 1'b1;
                             end else if (ask_probes == {ASK_IDX_BITS{1'b1}}) begin
                                 par_lvl_done <= 1'b1;
@@ -548,32 +563,30 @@ module layer_1 #(
 
                 // -------------------------------------------------------------
                 // Order Table Lookup for REDUCE / DELETE / REPLACE-Phase-A
+                //   Pre-loads downstream level-lookup & write registers
+                //   unconditionally so (ord_r_tag == req_tag) has tiny fanout!
                 // -------------------------------------------------------------
                 S_ORD_PROBE: begin
+                    req_side    <= ord_r_side;
+                    lvl_side    <= ord_r_side;
+                    lvl_is_add  <= 1'b0;
+                    lvl_px      <= ord_r_px;
+                    lvl_delta   <= {{(32-ORD_SHARES_W){1'b0}}, removed_ord_sh};
+                    bid_idx     <= hash_bid(ord_r_px);
+                    bid_raddr_r <= hash_bid(ord_r_px);
+                    bid_probes  <= {BID_IDX_BITS{1'b0}};
+                    ask_idx     <= hash_ask(ord_r_px);
+                    ask_raddr_r <= hash_ask(ord_r_px);
+                    ask_probes  <= {ASK_IDX_BITS{1'b0}};
+                    ord_waddr_r <= ord_idx;
+                    ord_wdata_r <= {1'b1, ord_r_side, ord_r_tag, ord_r_px, partial_rem_sh};
+
                     if (!ord_r_val) begin
                         state <= S_EMIT;
                     end else if (ord_r_tag == req_tag) begin
-                        req_side   <= ord_r_side;
-                        lvl_side   <= ord_r_side;
-                        lvl_is_add <= 1'b0;
-                        lvl_px     <= ord_r_px;
-                        lvl_delta  <= {{(32-ORD_SHARES_W){1'b0}}, removed_ord_sh};
-
-                        if (!ord_r_side) begin
-                            bid_idx     <= hash_bid(ord_r_px);
-                            bid_raddr_r <= hash_bid(ord_r_px);
-                            bid_probes  <= {BID_IDX_BITS{1'b0}};
-                        end else begin
-                            ask_idx     <= hash_ask(ord_r_px);
-                            ask_raddr_r <= hash_ask(ord_r_px);
-                            ask_probes  <= {ASK_IDX_BITS{1'b0}};
-                        end
-
                         if (is_partial_reduce) begin
-                            ord_we_r    <= 1'b1;
-                            ord_waddr_r <= ord_idx;
-                            ord_wdata_r <= {1'b1, ord_r_side, ord_r_tag, ord_r_px, partial_rem_sh};
-                            state       <= S_LVL_W1;
+                            ord_we_r <= 1'b1;
+                            state    <= S_LVL_W1;
                         end else begin
                             // Pipeline already holds ord_mem[ord_idx+1] in ord_ram_q!
                             ord_hole    <= ord_idx;
@@ -592,20 +605,19 @@ module layer_1 #(
                 end
 
                 // -------------------------------------------------------------
-                // Order Table Knuth Algorithm R Compaction (1 slot/clock)
+                // Order Table Knuth Algorithm R Compaction (decoupled waddr/wdata)
                 // -------------------------------------------------------------
                 S_ORD_DEL: begin
+                    ord_waddr_r <= ord_hole;
                     if (!ord_r_val || (ord_probes == ({ORD_IDX_BITS{1'b1}} - 2'd3))) begin
                         ord_we_r    <= 1'b1;
-                        ord_waddr_r <= ord_hole;
                         ord_wdata_r <= {ORD_ENTRY_W{1'b0}};
                         state       <= S_LVL_W1;
                     end else begin
+                        ord_wdata_r <= ord_rdata;
                         if (ord_d_home >= ord_d_hole) begin
-                            ord_we_r    <= 1'b1;
-                            ord_waddr_r <= ord_hole;
-                            ord_wdata_r <= ord_rdata;
-                            ord_hole    <= ord_idx;
+                            ord_we_r <= 1'b1;
+                            ord_hole <= ord_idx;
                         end
                         ord_idx     <= ord_idx + 1'b1;
                         ord_raddr_r <= ord_raddr_r + 1'b1;
@@ -629,24 +641,25 @@ module layer_1 #(
                 end
 
                 // -------------------------------------------------------------
-                // Price-Level Table Probing (1 slot/clock from fabric FF)
+                // Price-Level Table Probing (decoupled upd_lvl_qty/wdata enable)
                 // -------------------------------------------------------------
                 S_LVL_PROBE: begin
+                    upd_lvl_qty <= !lvl_side ? (lvl_is_add ? bid_add_qty : bid_sub_qty)
+                                             : (lvl_is_add ? ask_add_qty : ask_sub_qty);
+                    bid_waddr_r <= bid_idx;
+                    bid_wdata_r <= {1'b1, lvl_px, lvl_is_add ? bid_add_qty : bid_sub_qty};
+                    ask_waddr_r <= ask_idx;
+                    ask_wdata_r <= {1'b1, lvl_px, lvl_is_add ? ask_add_qty : ask_sub_qty};
+
                     if (!lvl_side) begin
                         if (lvl_is_add) begin
                             if (!bid_r_val) begin
                                 bid_we_r    <= 1'b1;
-                                bid_waddr_r <= bid_idx;
-                                bid_wdata_r <= {1'b1, lvl_px, lvl_delta};
                                 bid_lvl_cnt <= bid_lvl_cnt + 1'b1;
-                                upd_lvl_qty <= lvl_delta;
                                 state       <= S_TOP_PREP;
                             end else if (bid_r_px == lvl_px) begin
-                                bid_we_r    <= 1'b1;
-                                bid_waddr_r <= bid_idx;
-                                bid_wdata_r <= {1'b1, lvl_px, bid_r_qty + lvl_delta};
-                                upd_lvl_qty <= bid_r_qty + lvl_delta;
-                                state       <= S_TOP_PREP;
+                                bid_we_r <= 1'b1;
+                                state    <= S_TOP_PREP;
                             end else if (bid_probes == {BID_IDX_BITS{1'b1}}) begin
                                 state <= S_EMIT;
                             end else begin
@@ -659,14 +672,10 @@ module layer_1 #(
                                 state <= S_EMIT;
                             end else if (bid_r_px == lvl_px) begin
                                 if (bid_r_qty > lvl_delta) begin
-                                    bid_we_r    <= 1'b1;
-                                    bid_waddr_r <= bid_idx;
-                                    bid_wdata_r <= {1'b1, lvl_px, bid_r_qty - lvl_delta};
-                                    upd_lvl_qty <= bid_r_qty - lvl_delta;
-                                    state       <= S_TOP_PREP;
+                                    bid_we_r <= 1'b1;
+                                    state    <= S_TOP_PREP;
                                 end else begin
-                                    bid_lvl_cnt <= bid_lvl_cnt - 1'b1;
-                                    upd_lvl_qty <= 32'd0;
+                                    // Decrement bid_lvl_cnt at end of S_LVL_DEL so 32b px/qty compares don't drive cnt!
                                     bid_hole    <= bid_idx;
                                     bid_idx     <= bid_idx + 1'b1;
                                     bid_raddr_r <= bid_raddr_r + 1'b1;
@@ -685,17 +694,11 @@ module layer_1 #(
                         if (lvl_is_add) begin
                             if (!ask_r_val) begin
                                 ask_we_r    <= 1'b1;
-                                ask_waddr_r <= ask_idx;
-                                ask_wdata_r <= {1'b1, lvl_px, lvl_delta};
                                 ask_lvl_cnt <= ask_lvl_cnt + 1'b1;
-                                upd_lvl_qty <= lvl_delta;
                                 state       <= S_TOP_PREP;
                             end else if (ask_r_px == lvl_px) begin
-                                ask_we_r    <= 1'b1;
-                                ask_waddr_r <= ask_idx;
-                                ask_wdata_r <= {1'b1, lvl_px, ask_r_qty + lvl_delta};
-                                upd_lvl_qty <= ask_r_qty + lvl_delta;
-                                state       <= S_TOP_PREP;
+                                ask_we_r <= 1'b1;
+                                state    <= S_TOP_PREP;
                             end else if (ask_probes == {ASK_IDX_BITS{1'b1}}) begin
                                 state <= S_EMIT;
                             end else begin
@@ -708,14 +711,10 @@ module layer_1 #(
                                 state <= S_EMIT;
                             end else if (ask_r_px == lvl_px) begin
                                 if (ask_r_qty > lvl_delta) begin
-                                    ask_we_r    <= 1'b1;
-                                    ask_waddr_r <= ask_idx;
-                                    ask_wdata_r <= {1'b1, lvl_px, ask_r_qty - lvl_delta};
-                                    upd_lvl_qty <= ask_r_qty - lvl_delta;
-                                    state       <= S_TOP_PREP;
+                                    ask_we_r <= 1'b1;
+                                    state    <= S_TOP_PREP;
                                 end else begin
-                                    ask_lvl_cnt <= ask_lvl_cnt - 1'b1;
-                                    upd_lvl_qty <= 32'd0;
+                                    // Decrement ask_lvl_cnt at end of S_LVL_DEL so 32b px/qty compares don't drive cnt!
                                     ask_hole    <= ask_idx;
                                     ask_idx     <= ask_idx + 1'b1;
                                     ask_raddr_r <= ask_raddr_r + 1'b1;
@@ -734,21 +733,22 @@ module layer_1 #(
                 end
 
                 // -------------------------------------------------------------
-                // Price-Level Table Knuth Algorithm R Compaction (1 slot/clock)
+                // Price-Level Table Knuth Algorithm R Compaction (decoupled wdata)
                 // -------------------------------------------------------------
                 S_LVL_DEL: begin
+                    bid_waddr_r <= bid_hole;
+                    ask_waddr_r <= ask_hole;
                     if (!lvl_side) begin
                         if (!bid_r_val || (bid_probes == ({BID_IDX_BITS{1'b1}} - 2'd3))) begin
                             bid_we_r    <= 1'b1;
-                            bid_waddr_r <= bid_hole;
                             bid_wdata_r <= {LVL_ENTRY_W{1'b0}};
+                            bid_lvl_cnt <= bid_lvl_cnt - 1'b1;
                             state       <= S_TOP_PREP;
                         end else begin
+                            bid_wdata_r <= bid_rdata;
                             if (bid_d_home >= bid_d_hole) begin
-                                bid_we_r    <= 1'b1;
-                                bid_waddr_r <= bid_hole;
-                                bid_wdata_r <= bid_rdata;
-                                bid_hole    <= bid_idx;
+                                bid_we_r <= 1'b1;
+                                bid_hole <= bid_idx;
                             end
                             bid_idx     <= bid_idx + 1'b1;
                             bid_raddr_r <= bid_raddr_r + 1'b1;
@@ -757,15 +757,14 @@ module layer_1 #(
                     end else begin
                         if (!ask_r_val || (ask_probes == ({ASK_IDX_BITS{1'b1}} - 2'd3))) begin
                             ask_we_r    <= 1'b1;
-                            ask_waddr_r <= ask_hole;
                             ask_wdata_r <= {LVL_ENTRY_W{1'b0}};
+                            ask_lvl_cnt <= ask_lvl_cnt - 1'b1;
                             state       <= S_TOP_PREP;
                         end else begin
+                            ask_wdata_r <= ask_rdata;
                             if (ask_d_home >= ask_d_hole) begin
-                                ask_we_r    <= 1'b1;
-                                ask_waddr_r <= ask_hole;
-                                ask_wdata_r <= ask_rdata;
-                                ask_hole    <= ask_idx;
+                                ask_we_r <= 1'b1;
+                                ask_hole <= ask_idx;
                             end
                             ask_idx     <= ask_idx + 1'b1;
                             ask_raddr_r <= ask_raddr_r + 1'b1;
@@ -778,8 +777,10 @@ module layer_1 #(
                 // Top-K Stage 1: Parallel 32-Bit Comparators -> 1-Bit Flag FFs
                 // -------------------------------------------------------------
                 S_TOP_PREP: begin
-                    top_px_r  <= lvl_px;
-                    top_qty_r <= upd_lvl_qty;
+                    top_px_r      <= lvl_px;
+                    top_qty_r     <= upd_lvl_qty;
+                    top_qty_nz_r  <= (upd_lvl_qty != 32'd0);
+                    top_any_hit_r <= prep_any_hit;
                     if (!lvl_side) begin
                         for (k = 0; k < TOP_K; k = k + 1) begin
                             top_valid_r[k]  <= (k < bid_top_cnt);
@@ -810,8 +811,8 @@ module layer_1 #(
                             end
                             bid_top_cnt      <= 6'd0;
                             max_uncached_bid <= 32'd0;
-                        end else if (top_any_hit) begin
-                            if (top_qty_r != 32'd0) begin
+                        end else if (top_any_hit_r) begin
+                            if (top_qty_nz_r) begin
                                 for (k = 0; k < TOP_K; k = k + 1) begin
                                     if (top_eq_r[k]) bid_top_qty[k] <= top_qty_r;
                                 end
@@ -832,7 +833,7 @@ module layer_1 #(
                                 bid_top_qty[TOP_K - 1] <= 32'd0;
                                 bid_top_cnt            <= bid_top_cnt - 6'd1;
                             end
-                        end else if (top_qty_r != 32'd0) begin
+                        end else if (top_qty_nz_r) begin
                             if (top_qual_r) begin
                                 if (!top_valid_r[0] || top_better_r[0]) begin
                                     bid_top_px[0]  <= top_px_r;
@@ -867,8 +868,8 @@ module layer_1 #(
                             end
                             ask_top_cnt      <= 6'd0;
                             min_uncached_ask <= 32'hFFFF_FFFF;
-                        end else if (top_any_hit) begin
-                            if (top_qty_r != 32'd0) begin
+                        end else if (top_any_hit_r) begin
+                            if (top_qty_nz_r) begin
                                 for (k = 0; k < TOP_K; k = k + 1) begin
                                     if (top_eq_r[k]) ask_top_qty[k] <= top_qty_r;
                                 end
@@ -889,7 +890,7 @@ module layer_1 #(
                                 ask_top_qty[TOP_K - 1] <= 32'd0;
                                 ask_top_cnt            <= ask_top_cnt - 6'd1;
                             end
-                        end else if (top_qty_r != 32'd0) begin
+                        end else if (top_qty_nz_r) begin
                             if (top_qual_r) begin
                                 if (!top_valid_r[0] || top_better_r[0]) begin
                                     ask_top_px[0]  <= top_px_r;
@@ -921,9 +922,20 @@ module layer_1 #(
                 end
 
                 // -------------------------------------------------------------
-                // Top-K Stage 3: Registered BBO vs Uncached Bound / Replace Phase
+                // Top-K Stage 3: Fast-Bypass BBO Emit (7-clock fast path!)
+                //   Pre-loads BBO output data registers on (!bbo_valid || bbo_ready)
+                //   so 32b uncached-bound compare only drives 1-bit bbo_valid + state!
                 // -------------------------------------------------------------
                 S_TOP_CHECK: begin
+                    if (!bbo_valid || bbo_ready) begin
+                        bid_valid <= (bid_top_cnt != 6'd0);
+                        bid_px    <= (bid_top_cnt != 6'd0) ? bid_top_px[0]  : 32'd0;
+                        bid_qty   <= (bid_top_cnt != 6'd0) ? bid_top_qty[0] : 32'd0;
+                        ask_valid <= (ask_top_cnt != 6'd0);
+                        ask_px    <= (ask_top_cnt != 6'd0) ? ask_top_px[0]  : 32'd0;
+                        ask_qty   <= (ask_top_cnt != 6'd0) ? ask_top_qty[0] : 32'd0;
+                    end
+
                     if (cur_op == OP_REPLACE && !replace_phase) begin
                         // Launch Phase B of OP_REPLACE using parallel dual-bank upsert!
                         replace_phase <= 1'b1;
@@ -955,6 +967,9 @@ module layer_1 #(
                     end else if (lvl_side && (ask_lvl_cnt != {(ASK_IDX_BITS+1){1'b0}}) &&
                                  ((ask_top_cnt == 6'd0) || (ask_top_px[0] >= min_uncached_ask))) begin
                         state <= S_REFILL_CLEAR;
+                    end else if (!bbo_valid || bbo_ready) begin
+                        bbo_valid <= 1'b1;
+                        state     <= S_IDLE;
                     end else begin
                         state <= S_EMIT;
                     end
