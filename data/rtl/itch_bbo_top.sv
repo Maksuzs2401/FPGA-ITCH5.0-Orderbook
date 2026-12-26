@@ -5,16 +5,16 @@ import itch_pkg::*;
 // =============================================================================
 // Quartus Prime Top-Level Entity for Terasic DE10-Nano (5CSEBA6U23I7)
 //
-// Connects the complete hardware pipeline:
+// Connects the complete hardware pipeline at 100 MHz (via Cyclone V PLL):
+//   PIN_V11 (50 MHz) -> altera_pll (100 MHz core_clk)
 //   fifo_parser_top (async_fifo + itch_parser) -> layer_1 (Level-1 BBO Engine)
 //
-// Features (37 total physical pins — fits DE10-Nano 2x40 GPIO + LEDs/KEY0):
-//   1. Per-domain 2-FF async-assert / sync-deassert reset synchronizers
-//   2. Registered 128-bit BBO capture + 16-byte muxed GPIO readout (bbo_sel)
-//      so Quartus synthesizes 100% of all 459 M10K blocks & BBO comparators
-//      without exceeding 5CSEBA6U23I7 user I/O pin limits
-//   3. 1-cycle hardware bbo_strobe & tight-spread trade_trigger pulse pins for
-//      oscilloscope / Raspberry Pi 4B wire-to-wire latency measurement
+// Features (36 total physical pins — fits DE10-Nano 2x40 GPIO + LEDs/KEY0):
+//   1. On-chip Cyclone V Fractional PLL multiplying 50 MHz PIN_V11 -> 100 MHz
+//   2. Per-domain 2-FF async-assert / sync-deassert reset synchronizers
+//      (held in reset until both KEY[0] is released and 100 MHz PLL is locked)
+//   3. Registered 128-bit BBO capture + 16-byte muxed GPIO readout (bbo_sel)
+//   4. 1-cycle hardware bbo_strobe & tight-spread trade_trigger pulse pins
 // =============================================================================
 module itch_bbo_top #(
     parameter int          ADDR_WIDTH         = 9,       // 512-byte M10K CDC FIFO
@@ -27,7 +27,7 @@ module itch_bbo_top #(
     parameter int          TOP_K              = 16,
     parameter logic [31:0] TRIGGER_MAX_SPREAD = 32'd200  // $0.0200 tight-spread trigger
 ) (
-    // Clocks & Push-Button Reset (ext_rst_n -> DE10-Nano KEY[0], active-low)
+    // Clocks & Push-Button Reset (rclk -> PIN_V11 50 MHz, ext_rst_n -> KEY[0])
     input  logic       wclk,
     input  logic       rclk,
     input  logic       ext_rst_n,
@@ -38,7 +38,7 @@ module itch_bbo_top #(
     output logic       gpio_w_full,
     output logic       gpio_w_almost_full,
 
-    // BBO Byte-Slice Readout & Wire-to-Wire Latency Pins (rclk domain)
+    // BBO Byte-Slice Readout & Wire-to-Wire Latency Pins (100 MHz core_clk domain)
     input  logic [3:0] bbo_sel,            // Selects byte 0..15 of {ask_qty, ask_px, bid_qty, bid_px}
     output logic [7:0] bbo_byte,           // Selected byte of latest BBO snapshot
     output logic       bbo_strobe,         // 1-cycle pulse on every BBO update
@@ -49,6 +49,38 @@ module itch_bbo_top #(
 );
 
     // =========================================================================
+    // 0. Cyclone V Hardware PLL: 50.0 MHz (PIN_V11) -> 100.0 MHz (core_clk)
+    // =========================================================================
+    logic core_clk;
+    logic pll_locked;
+
+`ifdef __ICARUS__
+    assign core_clk   = rclk;
+    assign pll_locked = 1'b1;
+`else
+    altera_pll #(
+        .fractional_vco_multiplier ("false"),
+        .reference_clock_frequency ("50.0 MHz"),
+        .operation_mode            ("direct"),
+        .number_of_clocks          (1),
+        .output_clock_frequency0   ("100.000000 MHz"),
+        .phase_shift0              ("0 ps"),
+        .duty_cycle0               (50),
+        .pll_type                  ("General"),
+        .pll_subtype               ("General")
+    ) u_core_pll (
+        .rst      (1'b0),
+        .outclk   ({core_clk}),
+        .locked   (pll_locked),
+        .fboutclk (),
+        .fbclk    (1'b0),
+        .refclk   (rclk)
+    );
+`endif
+
+    wire sys_arst_n = ext_rst_n & pll_locked;
+
+    // =========================================================================
     // 1. Per-Domain 2-FF Reset Synchronizers (Async Assert, Sync Deassert)
     // =========================================================================
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
@@ -57,8 +89,8 @@ module itch_bbo_top #(
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic rrst_meta_n, rrst_n;
 
-    always_ff @(posedge wclk or negedge ext_rst_n) begin
-        if (!ext_rst_n) begin
+    always_ff @(posedge wclk or negedge sys_arst_n) begin
+        if (!sys_arst_n) begin
             wrst_meta_n <= 1'b0;
             wrst_n      <= 1'b0;
         end else begin
@@ -67,8 +99,8 @@ module itch_bbo_top #(
         end
     end
 
-    always_ff @(posedge rclk or negedge ext_rst_n) begin
-        if (!ext_rst_n) begin
+    always_ff @(posedge core_clk or negedge sys_arst_n) begin
+        if (!sys_arst_n) begin
             rrst_meta_n <= 1'b0;
             rrst_n      <= 1'b0;
         end else begin
@@ -94,7 +126,7 @@ module itch_bbo_top #(
     end
 
     // =========================================================================
-    // 3. Stage 1: CDC FWFT Async FIFO + ITCH 5.0 Hardware Parser
+    // 3. Stage 1: CDC FWFT Async FIFO + ITCH 5.0 Hardware Parser (100 MHz)
     // =========================================================================
     logic        ev_valid;
     itch_event_t ev_data;
@@ -111,7 +143,7 @@ module itch_bbo_top #(
         .w_data        (w_data_r),
         .w_full        (gpio_w_full),
         .w_almost_full (gpio_w_almost_full),
-        .rclk          (rclk),
+        .rclk          (core_clk),
         .rrst_n        (rrst_n),
         .ev_valid      (ev_valid),
         .ev_data       (ev_data),
@@ -119,7 +151,7 @@ module itch_bbo_top #(
     );
 
     // =========================================================================
-    // 4. Stage 2: Hardware Level-1 Order Book & BBO Engine
+    // 4. Stage 2: Hardware Level-1 Order Book & BBO Engine (100 MHz)
     // =========================================================================
     logic        bbo_valid;
     logic        bid_valid;
@@ -137,7 +169,7 @@ module itch_bbo_top #(
         .ORD_SHARES_W (ORD_SHARES_W),
         .TOP_K        (TOP_K)
     ) u_layer_1 (
-        .clk       (rclk),
+        .clk       (core_clk),
         .rst_n     (rrst_n),
         .ev_valid  (ev_valid),
         .ev_data   (ev_data),
@@ -165,7 +197,7 @@ module itch_bbo_top #(
                             (ask_px > bid_px) &&
                             ((ask_px - bid_px) <= TRIGGER_MAX_SPREAD);
 
-    always_ff @(posedge rclk or negedge rrst_n) begin
+    always_ff @(posedge core_clk or negedge rrst_n) begin
         if (!rrst_n) begin
             bbo_latched   <= 128'd0;
             bbo_sel_r     <= 4'd0;
@@ -193,11 +225,11 @@ module itch_bbo_top #(
         end
     end
 
-    // Synchronize wclk status flags into rclk for glitch-free LED display
+    // Synchronize wclk status flags into core_clk for glitch-free LED display
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic afull_s1, afull_s2, full_s1, full_s2;
 
-    always_ff @(posedge rclk or negedge rrst_n) begin
+    always_ff @(posedge core_clk or negedge rrst_n) begin
         if (!rrst_n) begin
             afull_s1 <= 1'b0; afull_s2 <= 1'b0;
             full_s1  <= 1'b0; full_s2  <= 1'b0;
@@ -214,7 +246,7 @@ module itch_bbo_top #(
         afull_s2,     // LED[3]  : FIFO almost-full backpressure active
         ask_valid,    // LED[2]  : Live AAPL Ask present in book
         bid_valid,    // LED[1]  : Live AAPL Bid present in book
-        init_done     // LED[0]  : Solid ON once 32K M10K clear finishes
+        init_done     // LED[0]  : Solid ON once 100 MHz PLL locks & 32K M10K clear finishes
     };
 
 endmodule

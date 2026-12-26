@@ -709,7 +709,7 @@ static int run_latency(const char *itch_path, const char *csv_path, int delay_lo
         uint64_t max = samples[sample_cnt - 1];
 
         printf("----------------------------------------------------------------\n");
-        printf("[HARDWARE WIRE-TO-WIRE TICK-TO-BBO LATENCY (@ 50 MHz PIN_V11)]\n");
+        printf("[HARDWARE WIRE-TO-WIRE TICK-TO-BBO LATENCY (100 MHz Cyclone V PLL)]\n");
         printf("  Events Verified        : %d / %d (BBO Mismatches: %d, Timeouts: %d)\n",
                processed, max_events, mismatches, timeouts);
         printf("  BBO Transitions Timed  : %d live wire-to-wire measurements\n", sample_cnt);
