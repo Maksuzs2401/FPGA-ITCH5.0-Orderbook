@@ -71,8 +71,14 @@ def try_run_native_c(args) -> int:
     cmd = [c_bin, "--itch", args.itch, "--csv", args.csv, "--delay-loops", str(args.delay_loops)]
     if args.pincheck:
         cmd.append("--pincheck")
-    elif args.verify:
+    elif args.verify or args.live_bbo or args.print_all:
         cmd.append("--verify")
+        if args.print_all:
+            cmd.append("--print-all")
+        elif args.live_bbo:
+            cmd.append("--live-bbo")
+        if args.pace_ms > 0:
+            cmd.extend(["--pace-ms", str(args.pace_ms)])
         if args.max_events > 0:
             cmd.extend(["--max-events", str(args.max_events)])
     elif args.latency:
@@ -231,9 +237,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Raspberry Pi 4B -> DE10-Nano ITCH 5.0 GPIO Streamer")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--pincheck", action="store_true", help="Test GPIO wiring on Event #1 (Ask=2999000 x 16)")
-    mode.add_argument("--verify", action="store_true", help="Verify FPGA BBO event-by-event against golden_bbo.csv")
+    mode.add_argument("--verify", action="store_true", help="Verify all 200,000 FPGA BBO events against golden_bbo.csv")
+    mode.add_argument("--live-bbo", action="store_true", help="Stream & print live formatted $ BBO ticker on every Top-of-Book change")
+    mode.add_argument("--print-all", action="store_true", help="Stream & print every single verified AAPL event (1..200,000) live")
     mode.add_argument("--latency", action="store_true", help="Measure physical wire-to-wire tick-to-BBO latency (ns)")
     mode.add_argument("--burst", action="store_true", help="Full-speed RAM burst benchmark (default)")
+    ap.add_argument("--pace-ms", type=int, default=0, help="Optional delay (ms) between printed rows for human-readable live ticker demo")
     ap.add_argument("--itch", default="data/filtered_stimulus.itch", help="Path to framed binary .itch stimulus")
     ap.add_argument("--csv", default="data/golden_bbo.csv", help="Path to golden_bbo.csv")
     ap.add_argument("--delay-loops", type=int, default=6, help="GPIO setup/hold spin loops in C driver (1=fastest, 6=safe jumper wires)")

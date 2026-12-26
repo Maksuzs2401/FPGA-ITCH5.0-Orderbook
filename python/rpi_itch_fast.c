@@ -323,8 +323,40 @@ static int run_pincheck(const char *itch_path, int delay_loops) {
     }
 }
 
+static void print_live_bbo_row(unsigned long seq, char ctype, unsigned long long cref,
+                               const bbo_snapshot_t *bbo) {
+    char bid_str[32], ask_str[32], spr_str[32];
+    if (bbo->bid_qty > 0) {
+        snprintf(bid_str, sizeof(bid_str), "$%u.%04u x %-5u",
+                 bbo->bid_px / 10000u, bbo->bid_px % 10000u, bbo->bid_qty);
+    } else {
+        snprintf(bid_str, sizeof(bid_str), "     ---  x 0    ");
+    }
+
+    if (bbo->ask_qty > 0) {
+        snprintf(ask_str, sizeof(ask_str), "$%u.%04u x %-5u",
+                 bbo->ask_px / 10000u, bbo->ask_px % 10000u, bbo->ask_qty);
+    } else {
+        snprintf(ask_str, sizeof(ask_str), "     ---  x 0    ");
+    }
+
+    int trig = 0;
+    if (bbo->bid_qty > 0 && bbo->ask_qty > 0 && bbo->ask_px > bbo->bid_px) {
+        uint32_t sp = bbo->ask_px - bbo->bid_px;
+        snprintf(spr_str, sizeof(spr_str), "$%u.%04u", sp / 10000u, sp % 10000u);
+        if (sp <= 200u) trig = 1;
+    } else {
+        snprintf(spr_str, sizeof(spr_str), "    ---");
+    }
+
+    printf("  [Seq %6lu | '%c' #%-8llu] BID: %s | ASK: %s | Sprd: %s [OK]%s\n",
+           seq, ctype, cref, bid_str, ask_str, spr_str,
+           trig ? " << TRIGGER!" : "");
+}
+
 /* Mode 2: Packet-by-packet silicon verification against data/golden_bbo.csv */
-static int run_verify(const char *itch_path, const char *csv_path, int delay_loops, int max_events) {
+static int run_verify(const char *itch_path, const char *csv_path, int delay_loops,
+                      int max_events, int live_mode, int pace_ms) {
     wait_for_clean_fpga_reset();
     release_wclk_reset(delay_loops);
 
@@ -350,6 +382,7 @@ static int run_verify(const char *itch_path, const char *csv_path, int delay_loo
     size_t pos = 0;
     int verified = 0;
     int mismatches = 0;
+    bbo_snapshot_t prev_bbo = {0, 0, 0, 0};
 
     while (pos + 2 <= len && (max_events <= 0 || verified < max_events)) {
         uint16_t mlen = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
@@ -372,12 +405,8 @@ static int run_verify(const char *itch_path, const char *csv_path, int delay_loo
 
         if (locate == 13 && is_book_msg(mtype)) {
             flush_w_pipe(delay_loops);
-            /* Wait up to ~350 us in case a rare 8K BRAM Top-16 refill sweep runs */
-            spin_delay(300);
-            if (verified > 8000) {
-                /* Extra settle headroom around rare deep-book refill events */
-                sleep_us(300);
-            }
+            /* Fast ~0.6 us settle for 99.94% Top-16 cache hits; adaptive retry for rare BRAM refills */
+            spin_delay(50);
 
             bbo_snapshot_t got;
             read_fpga_bbo(&got);
@@ -396,6 +425,13 @@ static int run_verify(const char *itch_path, const char *csv_path, int delay_loo
 
             if (got.bid_px != ebpx || got.bid_qty != ebqty ||
                 got.ask_px != eapx || got.ask_qty != aqty) {
+                /* Wait 200 us in case an 8K M10K BRAM refill (~98 us @ 133 MHz) is completing */
+                sleep_us(200);
+                read_fpga_bbo(&got);
+            }
+
+            if (got.bid_px != ebpx || got.bid_qty != ebqty ||
+                got.ask_px != eapx || got.ask_qty != aqty) {
                 if (mismatches < 20) {
                     printf("  [MISMATCH seq=%lu '%c' ref=%llu] GOT Bid=%u x %u, Ask=%u x %u | EXP Bid=%u x %u, Ask=%u x %u\n",
                            seq, ctype, cref,
@@ -407,13 +443,23 @@ static int run_verify(const char *itch_path, const char *csv_path, int delay_loo
                     printf("  [ABORT] Stopping after 20 mismatches.\n");
                     break;
                 }
-            } else if (verified < 10) {
-                printf("  [Seq %lu | '%c' ref=%llu] Bid: %u x %u | Ask: %u x %u (OK)\n",
-                       seq, ctype, cref, got.bid_px, got.bid_qty, got.ask_px, got.ask_qty);
+            } else {
+                int bbo_changed = (got.bid_px != prev_bbo.bid_px || got.bid_qty != prev_bbo.bid_qty ||
+                                   got.ask_px != prev_bbo.ask_px || got.ask_qty != prev_bbo.ask_qty);
+                if (live_mode == 2 || (live_mode == 1 && bbo_changed)) {
+                    print_live_bbo_row(seq, ctype, cref, &got);
+                    if (pace_ms > 0) {
+                        fflush(stdout);
+                        sleep_us((unsigned int)pace_ms * 1000u);
+                    }
+                } else if (live_mode == 0 && verified < 10) {
+                    print_live_bbo_row(seq, ctype, cref, &got);
+                }
             }
 
+            prev_bbo = got;
             verified++;
-            if (verified % 10000 == 0) {
+            if (live_mode == 0 && (verified % 25000 == 0)) {
                 printf("  [PROGRESS] Verified %d hardware BBO events | Mismatches: %d\n", verified, mismatches);
             }
         }
@@ -736,12 +782,22 @@ int main(int argc, char **argv) {
     const char *csv_path  = "data/golden_bbo.csv";
     int delay_loops       = 6;
     int max_events        = 0;
+    int live_mode         = 0; /* 0 = summary, 1 = --live-bbo, 2 = --print-all */
+    int pace_ms           = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--pincheck") == 0) {
             mode = "pincheck";
         } else if (strcmp(argv[i], "--verify") == 0) {
             mode = "verify";
+        } else if (strcmp(argv[i], "--live-bbo") == 0) {
+            mode = "verify";
+            live_mode = 1;
+        } else if (strcmp(argv[i], "--print-all") == 0) {
+            mode = "verify";
+            live_mode = 2;
+        } else if (strcmp(argv[i], "--pace-ms") == 0 && i + 1 < argc) {
+            pace_ms = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--latency") == 0) {
             mode = "latency";
         } else if (strcmp(argv[i], "--burst") == 0) {
@@ -765,7 +821,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "pincheck") == 0) {
         return run_pincheck(itch_path, delay_loops);
     } else if (strcmp(mode, "verify") == 0) {
-        return run_verify(itch_path, csv_path, delay_loops, max_events);
+        return run_verify(itch_path, csv_path, delay_loops, max_events, live_mode, pace_ms);
     } else if (strcmp(mode, "latency") == 0) {
         return run_latency(itch_path, csv_path, delay_loops, max_events);
     } else {
