@@ -181,7 +181,10 @@ module layer_1 #(
         S_REFILL_W2     = 5'd16,
         S_REFILL_SCAN   = 5'd17,
         S_REFILL_APPLY  = 5'd18,
-        S_EMIT          = 5'd19
+        S_EMIT          = 5'd19,
+        S_PAR_W1        = 5'd20,
+        S_PAR_W2        = 5'd21,
+        S_PAR_PROBE     = 5'd22
     } state_e;
 
     state_e                  state;
@@ -190,7 +193,8 @@ module layer_1 #(
     // Transaction registers
     logic [1:0]              cur_op;
     logic                    replace_phase;
-    logic                    is_ord_insert;
+    logic                    par_ord_done;
+    logic                    par_lvl_done;
     logic                    req_side;
     logic [31:0]             req_tag;
     logic [31:0]             req_px;
@@ -264,6 +268,14 @@ module layer_1 #(
     assign ask_d_home   = ask_idx - ask_del_home;
     assign ask_d_hole   = ask_idx - ask_hole;
 
+    // Parallel OP_ADD / OP_REPLACE-Phase-B completion flags
+    logic par_ord_hit, par_lvl_hit;
+    assign par_ord_hit = par_ord_done || !ord_r_val || (ord_r_tag == req_tag) ||
+                         (ord_probes == {ORD_IDX_BITS{1'b1}});
+    assign par_lvl_hit = par_lvl_done ||
+                         (!lvl_side ? (!bid_r_val || (bid_r_px == lvl_px) || (bid_probes == {BID_IDX_BITS{1'b1}}))
+                                    : (!ask_r_val || (ask_r_px == lvl_px) || (ask_probes == {ASK_IDX_BITS{1'b1}})));
+
     // Prefix-OR over 1-bit top_eq_r flags (zero 32-bit comparators!)
     logic [TOP_K-1:0] top_hit_ge;
     logic             top_any_hit;
@@ -299,7 +311,8 @@ module layer_1 #(
             ask_wdata_r      <= {LVL_ENTRY_W{1'b0}};
             cur_op           <= OP_ADD;
             replace_phase    <= 1'b0;
-            is_ord_insert    <= 1'b0;
+            par_ord_done     <= 1'b0;
+            par_lvl_done     <= 1'b0;
             req_side         <= 1'b0;
             req_tag          <= 32'd0;
             req_px           <= 32'd0;
@@ -391,6 +404,8 @@ module layer_1 #(
 
                 // -------------------------------------------------------------
                 // Accept Normalized ITCH Micro-Op
+                //   OP_ADD launches Order + Price-Level M10K banks IN PARALLEL
+                //   (8-clock fast path vs 11-clock serial path!)
                 // -------------------------------------------------------------
                 S_IDLE: begin
                     if (ev_valid) begin
@@ -405,11 +420,116 @@ module layer_1 #(
                         rep_new_px    <= ev_data.price;
                         rep_new_sh    <= clamp_shares(ev_data.shares);
 
-                        is_ord_insert <= (ev_data.op == OP_ADD);
                         ord_idx       <= hash_ord(fold_order_ref(ev_data.order_ref));
                         ord_raddr_r   <= hash_ord(fold_order_ref(ev_data.order_ref));
                         ord_probes    <= {ORD_IDX_BITS{1'b0}};
-                        state         <= S_ORD_W1;
+
+                        if (ev_data.op == OP_ADD) begin
+                            par_ord_done <= 1'b0;
+                            par_lvl_done <= 1'b0;
+                            lvl_side     <= ev_data.side;
+                            lvl_is_add   <= 1'b1;
+                            lvl_px       <= ev_data.price;
+                            lvl_delta    <= {{(32-ORD_SHARES_W){1'b0}}, clamp_shares(ev_data.shares)};
+                            if (!ev_data.side) begin
+                                bid_idx     <= hash_bid(ev_data.price);
+                                bid_raddr_r <= hash_bid(ev_data.price);
+                                bid_probes  <= {BID_IDX_BITS{1'b0}};
+                            end else begin
+                                ask_idx     <= hash_ask(ev_data.price);
+                                ask_raddr_r <= hash_ask(ev_data.price);
+                                ask_probes  <= {ASK_IDX_BITS{1'b0}};
+                            end
+                            state <= S_PAR_W1;
+                        end else begin
+                            state <= S_ORD_W1;
+                        end
+                    end
+                end
+
+                // -------------------------------------------------------------
+                // Parallel Dual-Bank M10K Lookup & Upsert (OP_ADD & REPLACE B)
+                // -------------------------------------------------------------
+                S_PAR_W1: begin
+                    ord_raddr_r <= ord_raddr_r + 1'b1;
+                    if (!lvl_side) bid_raddr_r <= bid_raddr_r + 1'b1;
+                    else           ask_raddr_r <= ask_raddr_r + 1'b1;
+                    state <= S_PAR_W2;
+                end
+
+                S_PAR_W2: begin
+                    ord_raddr_r <= ord_raddr_r + 1'b1;
+                    if (!lvl_side) bid_raddr_r <= bid_raddr_r + 1'b1;
+                    else           ask_raddr_r <= ask_raddr_r + 1'b1;
+                    state <= S_PAR_PROBE;
+                end
+
+                S_PAR_PROBE: begin
+                    // Arm 1: Order M10K Bank
+                    if (!par_ord_done) begin
+                        if (!ord_r_val || (ord_r_tag == req_tag)) begin
+                            ord_we_r     <= 1'b1;
+                            ord_waddr_r  <= ord_idx;
+                            ord_wdata_r  <= {1'b1, req_side, req_tag, req_px, req_sh};
+                            par_ord_done <= 1'b1;
+                        end else if (ord_probes == {ORD_IDX_BITS{1'b1}}) begin
+                            par_ord_done <= 1'b1;
+                        end else begin
+                            ord_idx     <= ord_idx + 1'b1;
+                            ord_raddr_r <= ord_raddr_r + 1'b1;
+                            ord_probes  <= ord_probes + 1'b1;
+                        end
+                    end
+
+                    // Arm 2: Price-Level M10K Bank (runs concurrently with Arm 1!)
+                    if (!par_lvl_done) begin
+                        if (!lvl_side) begin
+                            if (!bid_r_val) begin
+                                bid_we_r     <= 1'b1;
+                                bid_waddr_r  <= bid_idx;
+                                bid_wdata_r  <= {1'b1, lvl_px, lvl_delta};
+                                bid_lvl_cnt  <= bid_lvl_cnt + 1'b1;
+                                upd_lvl_qty  <= lvl_delta;
+                                par_lvl_done <= 1'b1;
+                            end else if (bid_r_px == lvl_px) begin
+                                bid_we_r     <= 1'b1;
+                                bid_waddr_r  <= bid_idx;
+                                bid_wdata_r  <= {1'b1, lvl_px, bid_r_qty + lvl_delta};
+                                upd_lvl_qty  <= bid_r_qty + lvl_delta;
+                                par_lvl_done <= 1'b1;
+                            end else if (bid_probes == {BID_IDX_BITS{1'b1}}) begin
+                                par_lvl_done <= 1'b1;
+                            end else begin
+                                bid_idx     <= bid_idx + 1'b1;
+                                bid_raddr_r <= bid_raddr_r + 1'b1;
+                                bid_probes  <= bid_probes + 1'b1;
+                            end
+                        end else begin
+                            if (!ask_r_val) begin
+                                ask_we_r     <= 1'b1;
+                                ask_waddr_r  <= ask_idx;
+                                ask_wdata_r  <= {1'b1, lvl_px, lvl_delta};
+                                ask_lvl_cnt  <= ask_lvl_cnt + 1'b1;
+                                upd_lvl_qty  <= lvl_delta;
+                                par_lvl_done <= 1'b1;
+                            end else if (ask_r_px == lvl_px) begin
+                                ask_we_r     <= 1'b1;
+                                ask_waddr_r  <= ask_idx;
+                                ask_wdata_r  <= {1'b1, lvl_px, ask_r_qty + lvl_delta};
+                                upd_lvl_qty  <= ask_r_qty + lvl_delta;
+                                par_lvl_done <= 1'b1;
+                            end else if (ask_probes == {ASK_IDX_BITS{1'b1}}) begin
+                                par_lvl_done <= 1'b1;
+                            end else begin
+                                ask_idx     <= ask_idx + 1'b1;
+                                ask_raddr_r <= ask_raddr_r + 1'b1;
+                                ask_probes  <= ask_probes + 1'b1;
+                            end
+                        end
+                    end
+
+                    if (par_ord_hit && par_lvl_hit) begin
+                        state <= S_TOP_PREP;
                     end
                 end
 
@@ -427,76 +547,47 @@ module layer_1 #(
                 end
 
                 // -------------------------------------------------------------
-                // Order Table Probing (1 slot/clock from fabric FF ord_rdata)
+                // Order Table Lookup for REDUCE / DELETE / REPLACE-Phase-A
                 // -------------------------------------------------------------
                 S_ORD_PROBE: begin
-                    if (is_ord_insert) begin
-                        if (!ord_r_val || (ord_r_tag == req_tag)) begin
+                    if (!ord_r_val) begin
+                        state <= S_EMIT;
+                    end else if (ord_r_tag == req_tag) begin
+                        req_side   <= ord_r_side;
+                        lvl_side   <= ord_r_side;
+                        lvl_is_add <= 1'b0;
+                        lvl_px     <= ord_r_px;
+                        lvl_delta  <= {{(32-ORD_SHARES_W){1'b0}}, removed_ord_sh};
+
+                        if (!ord_r_side) begin
+                            bid_idx     <= hash_bid(ord_r_px);
+                            bid_raddr_r <= hash_bid(ord_r_px);
+                            bid_probes  <= {BID_IDX_BITS{1'b0}};
+                        end else begin
+                            ask_idx     <= hash_ask(ord_r_px);
+                            ask_raddr_r <= hash_ask(ord_r_px);
+                            ask_probes  <= {ASK_IDX_BITS{1'b0}};
+                        end
+
+                        if (is_partial_reduce) begin
                             ord_we_r    <= 1'b1;
                             ord_waddr_r <= ord_idx;
-                            ord_wdata_r <= {1'b1, req_side, req_tag, req_px, req_sh};
-
-                            lvl_side    <= req_side;
-                            lvl_is_add  <= 1'b1;
-                            lvl_px      <= req_px;
-                            lvl_delta   <= {{(32-ORD_SHARES_W){1'b0}}, req_sh};
-                            if (!req_side) begin
-                                bid_idx     <= hash_bid(req_px);
-                                bid_raddr_r <= hash_bid(req_px);
-                                bid_probes  <= {BID_IDX_BITS{1'b0}};
-                            end else begin
-                                ask_idx     <= hash_ask(req_px);
-                                ask_raddr_r <= hash_ask(req_px);
-                                ask_probes  <= {ASK_IDX_BITS{1'b0}};
-                            end
-                            state <= S_LVL_W1;
-                        end else if (ord_probes == {ORD_IDX_BITS{1'b1}}) begin
-                            state <= S_EMIT;
+                            ord_wdata_r <= {1'b1, ord_r_side, ord_r_tag, ord_r_px, partial_rem_sh};
+                            state       <= S_LVL_W1;
                         end else begin
+                            // Pipeline already holds ord_mem[ord_idx+1] in ord_ram_q!
+                            ord_hole    <= ord_idx;
                             ord_idx     <= ord_idx + 1'b1;
                             ord_raddr_r <= ord_raddr_r + 1'b1;
-                            ord_probes  <= ord_probes + 1'b1;
+                            ord_probes  <= {ORD_IDX_BITS{1'b0}};
+                            state       <= S_ORD_DEL;
                         end
+                    end else if (ord_probes == {ORD_IDX_BITS{1'b1}}) begin
+                        state <= S_EMIT;
                     end else begin
-                        if (!ord_r_val) begin
-                            state <= S_EMIT;
-                        end else if (ord_r_tag == req_tag) begin
-                            req_side   <= ord_r_side;
-                            lvl_side   <= ord_r_side;
-                            lvl_is_add <= 1'b0;
-                            lvl_px     <= ord_r_px;
-                            lvl_delta  <= {{(32-ORD_SHARES_W){1'b0}}, removed_ord_sh};
-
-                            if (!ord_r_side) begin
-                                bid_idx     <= hash_bid(ord_r_px);
-                                bid_raddr_r <= hash_bid(ord_r_px);
-                                bid_probes  <= {BID_IDX_BITS{1'b0}};
-                            end else begin
-                                ask_idx     <= hash_ask(ord_r_px);
-                                ask_raddr_r <= hash_ask(ord_r_px);
-                                ask_probes  <= {ASK_IDX_BITS{1'b0}};
-                            end
-
-                            if (is_partial_reduce) begin
-                                ord_we_r    <= 1'b1;
-                                ord_waddr_r <= ord_idx;
-                                ord_wdata_r <= {1'b1, ord_r_side, ord_r_tag, ord_r_px, partial_rem_sh};
-                                state       <= S_LVL_W1;
-                            end else begin
-                                // Pipeline already holds ord_mem[ord_idx+1] in ord_ram_q!
-                                ord_hole    <= ord_idx;
-                                ord_idx     <= ord_idx + 1'b1;
-                                ord_raddr_r <= ord_raddr_r + 1'b1;
-                                ord_probes  <= {ORD_IDX_BITS{1'b0}};
-                                state       <= S_ORD_DEL;
-                            end
-                        end else if (ord_probes == {ORD_IDX_BITS{1'b1}}) begin
-                            state <= S_EMIT;
-                        end else begin
-                            ord_idx     <= ord_idx + 1'b1;
-                            ord_raddr_r <= ord_raddr_r + 1'b1;
-                            ord_probes  <= ord_probes + 1'b1;
-                        end
+                        ord_idx     <= ord_idx + 1'b1;
+                        ord_raddr_r <= ord_raddr_r + 1'b1;
+                        ord_probes  <= ord_probes + 1'b1;
                     end
                 end
 
@@ -834,15 +925,30 @@ module layer_1 #(
                 // -------------------------------------------------------------
                 S_TOP_CHECK: begin
                     if (cur_op == OP_REPLACE && !replace_phase) begin
+                        // Launch Phase B of OP_REPLACE using parallel dual-bank upsert!
                         replace_phase <= 1'b1;
-                        is_ord_insert <= 1'b1;
+                        par_ord_done  <= 1'b0;
+                        par_lvl_done  <= 1'b0;
                         req_tag       <= rep_new_tag;
                         req_px        <= rep_new_px;
                         req_sh        <= rep_new_sh;
                         ord_idx       <= hash_ord(rep_new_tag);
                         ord_raddr_r   <= hash_ord(rep_new_tag);
                         ord_probes    <= {ORD_IDX_BITS{1'b0}};
-                        state         <= S_ORD_W1;
+                        lvl_side      <= req_side;
+                        lvl_is_add    <= 1'b1;
+                        lvl_px        <= rep_new_px;
+                        lvl_delta     <= {{(32-ORD_SHARES_W){1'b0}}, rep_new_sh};
+                        if (!req_side) begin
+                            bid_idx     <= hash_bid(rep_new_px);
+                            bid_raddr_r <= hash_bid(rep_new_px);
+                            bid_probes  <= {BID_IDX_BITS{1'b0}};
+                        end else begin
+                            ask_idx     <= hash_ask(rep_new_px);
+                            ask_raddr_r <= hash_ask(rep_new_px);
+                            ask_probes  <= {ASK_IDX_BITS{1'b0}};
+                        end
+                        state         <= S_PAR_W1;
                     end else if (!lvl_side && (bid_lvl_cnt != {(BID_IDX_BITS+1){1'b0}}) &&
                                  ((bid_top_cnt == 6'd0) || (bid_top_px[0] <= max_uncached_bid))) begin
                         state <= S_REFILL_CLEAR;

@@ -709,7 +709,7 @@ static int run_latency(const char *itch_path, const char *csv_path, int delay_lo
         uint64_t max = samples[sample_cnt - 1];
 
         printf("----------------------------------------------------------------\n");
-        printf("[HARDWARE WIRE-TO-WIRE TICK-TO-BBO LATENCY (100 MHz Cyclone V PLL)]\n");
+        printf("[HARDWARE WIRE-TO-WIRE TICK-TO-BBO LATENCY (120 MHz PLL + Parallel Dual-Bank)]\n");
         printf("  Events Verified        : %d / %d (BBO Mismatches: %d, Timeouts: %d)\n",
                processed, max_events, mismatches, timeouts);
         printf("  BBO Transitions Timed  : %d live wire-to-wire measurements\n", sample_cnt);
@@ -722,8 +722,7 @@ static int run_latency(const char *itch_path, const char *csv_path, int delay_lo
         printf("  --------------------------------------------------------------\n");
         printf("  Note: Includes RPi GPIO out -> Jumper Wire -> 2-FF Gray CDC ->\n");
         printf("        ITCH 5.0 Parser -> M10K Order Book -> BBO Mux -> RPi GPIO in.\n");
-        printf("        (Pure internal FPGA core latency from RTL sim: 11 clks min =\n");
-        printf("         220 ns @ 50 MHz / 110 ns @ 100 MHz; 16.8 clks avg = 168 ns @ 100 MHz)\n");
+        printf("        (Pure internal FPGA core latency: 8 clks min = 66.7 ns @ 120 MHz)\n");
         printf("----------------------------------------------------------------\n");
     }
 

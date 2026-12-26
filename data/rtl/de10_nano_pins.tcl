@@ -92,5 +92,18 @@ foreach port {
     set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to $port
 }
 
+# -----------------------------------------------------------------------------
+# 4. ASIC-Style Physical Synthesis & High-Fmax Timing Closure (120+ MHz)
+#    - Register Retiming    : slides FFs across LUT stages (Leiserson-Saxe)
+#    - Register Duplication : clones high-fanout M10K addr/we FFs per quadrant
+#    - High Performance     : aggressive timing-driven synthesis & router effort
+# -----------------------------------------------------------------------------
+set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
+set_global_assignment -name SYNTH_TIMING_DRIVEN_SYNTHESIS ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON
+set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
+
 export_assignments
-post_message "Applied all 36 DE10-Nano (5CSEBA6U23I7) pin assignments for itch_bbo_top."
+post_message "Applied all 36 DE10-Nano pins + ASIC-style Physical Synthesis Retiming/Cloning."

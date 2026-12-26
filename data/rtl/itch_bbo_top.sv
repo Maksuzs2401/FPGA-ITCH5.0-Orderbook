@@ -5,10 +5,10 @@ import itch_pkg::*;
 // =============================================================================
 // Quartus Prime Top-Level Entity for Terasic DE10-Nano (5CSEBA6U23I7)
 //
-// Connects the complete hardware pipeline at 100 MHz (via Cyclone V PLL):
-//   PIN_V11 (50 MHz) -> altera_pll (100 MHz core_clk)
+// Connects the complete hardware pipeline at 120 MHz (via Cyclone V PLL):
+//   PIN_V11 (50 MHz) -> altera_pll (120 MHz core_clk)
 //   fifo_parser_top (async_fifo + itch_parser) -> layer_1 (Level-1 BBO Engine)
-//
+//source C:/Users/sujal/ITCH5/ITCH5/data/rtl/de10_nano_pins.tcl
 // Features (36 total physical pins — fits DE10-Nano 2x40 GPIO + LEDs/KEY0):
 //   1. On-chip Cyclone V Fractional PLL multiplying 50 MHz PIN_V11 -> 100 MHz
 //   2. Per-domain 2-FF async-assert / sync-deassert reset synchronizers
@@ -49,7 +49,8 @@ module itch_bbo_top #(
 );
 
     // =========================================================================
-    // 0. Cyclone V Hardware PLL: 50.0 MHz (PIN_V11) -> 100.0 MHz (core_clk)
+    // 0. Cyclone V Hardware PLL: 50.0 MHz (PIN_V11) -> 120.0 MHz (core_clk)
+    //    Integer VCO: 50 MHz * 12 = 600 MHz VCO, / 5 = 120.000000 MHz (8.333 ns)
     // =========================================================================
     logic core_clk;
     logic pll_locked;
@@ -63,7 +64,7 @@ module itch_bbo_top #(
         .reference_clock_frequency ("50.0 MHz"),
         .operation_mode            ("direct"),
         .number_of_clocks          (1),
-        .output_clock_frequency0   ("100.000000 MHz"),
+        .output_clock_frequency0   ("120.000000 MHz"),
         .phase_shift0              ("0 ps"),
         .duty_cycle0               (50),
         .pll_type                  ("General"),
