@@ -2,17 +2,9 @@
 
 import itch_pkg::*;
 
-// =============================================================================
-// Stage 1 Wrapper: Ingress CDC Async FIFO + NASDAQ TotalView-ITCH 5.0 Parser
-//
-// Bridges raw 8-bit source-synchronous ITCH byte streams from the Raspberry Pi
-// write clock domain (wclk) across a 512x8 Gray-coded FWFT M10K Async FIFO into
-// the 100 MHz FPGA core clock domain (rclk), emitting normalized 195-bit
-// itch_event_t book micro-ops with valid/ready backpressure.
-// =============================================================================
 module fifo_parser_top #(
     parameter int          ADDR_WIDTH         = 9,      // 2^9 = 512-byte M10K FIFO
-    parameter int          ALMOST_FULL_MARGIN = 16,     // Headroom for RPi GPIO backpressure
+    parameter int          ALMOST_FULL_MARGIN = 16,     
     parameter logic [15:0] TARGET_LOCATE      = 16'd13  // AAPL in 12302019.NASDAQ_ITCH50
 ) (
     // Write Clock Domain (Raspberry Pi 4B 8-bit parallel GPIO bus)

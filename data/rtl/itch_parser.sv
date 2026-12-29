@@ -120,21 +120,22 @@ module itch_parser #(
                             endcase
                         end
 
-                        // Bytes 1..2: Stock Locate hardware filter
+                        // Bytes 1..2: see what is stock at the byte 1 and 2.
+                        // This helps in identifying the specific stock for the message.
                         if (byte_idx == 16'd1) begin
                             locate_hi <= s_data;
                         end else if (byte_idx == 16'd2) begin
                             locate_match <= ({locate_hi, s_data} == TARGET_LOCATE);
                         end
 
-                        // Bytes 11+: Shift fields only for matching book messages
+                        // Bytes 11:18 Shift fields only for matching book messages
                         if (is_book_msg && locate_match) begin
                             // Bytes 11..18: Primary Order ID (shared across all 4 formats)
                             if (byte_idx >= 16'd11 && byte_idx <= 16'd18) begin
                                 order_ref_reg <= {order_ref_reg[55:0], s_data};
                             end
 
-                            // Bytes 19+: Format-specific fields
+                            // Bytes 19, 20:23, 32:35: Format-specific fields
                             case (op_reg)
                                 OP_ADD: begin
                                     if (byte_idx == 16'd19) begin
