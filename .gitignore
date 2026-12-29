@@ -1,0 +1,22 @@
+# Simulation binaries & waveform dumps
+*.vvp
+*.vcd
+
+# Compiled Raspberry Pi C binary & Python bytecode
+python/rpi_itch_fast
+__pycache__/
+*.pyc
+
+# Quartus build artifacts (if built inside repo)
+output_files/
+db/
+incremental_db/
+*.rpt
+*.sof
+*.pof
+*.jdi
+*.summary
+*.smsg
+*.done
+*.pin
+*.qws
