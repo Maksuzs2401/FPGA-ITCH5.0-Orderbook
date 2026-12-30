@@ -150,6 +150,8 @@ Every optimization below was measured end-to-end across **25,000 live AAPL order
 
 ## Hardware Wiring (DE10-Nano `JP1` ↔ Raspberry Pi 4B)
 
+![DE10-Nano and Raspberry Pi 4B Hardware Bench Setup](docs/setup_image.jpeg)
+
 All I/O pins are configured as **`3.3-V LVTTL`** in [`data/rtl/de10_nano_pins.tcl`](data/rtl/de10_nano_pins.tcl). Connect **GND** (`JP1` Pins `12` & `30`) to Raspberry Pi `GND` before powering up.
 
 | Signal | Direction | DE10-Nano `JP1` Pin | Cyclone V Pin | RPi 4B BCM | Description |
