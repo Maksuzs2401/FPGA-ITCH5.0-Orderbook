@@ -1,28 +1,3 @@
-/*
- * ============================================================================
- * Raspberry Pi 4B (BCM2711) Source-Synchronous GPIO ITCH 5.0 Streamer &
- * Live DE10-Nano (5CSEBA6U23I7) Silicon BBO Verifier
- *
- * Uses /dev/gpiomem directly (zero external libraries required).
- * Matches data/rtl/itch_bbo_top.sv and data/rtl/de10_nano_pins.tcl pinout:
- *   Pi -> FPGA (Outputs):
- *     BCM  4..11 : gpio_w_data[0..7]  (DE10-Nano JP1 Pins  1..8)
- *     BCM 12     : gpio_w_en          (DE10-Nano JP1 Pin   9)
- *     BCM 18     : wclk               (DE10-Nano JP1 Pin  14)
- *     BCM 2,3,14,15 : bbo_sel[0..3]   (DE10-Nano JP1 Pins 17..20)
- *
- *   FPGA -> Pi (Inputs):
- *     BCM 13     : gpio_w_almost_full (DE10-Nano JP1 Pin  10)
- *     BCM 19     : gpio_w_full        (DE10-Nano JP1 Pin  13)
- *     BCM 16     : bbo_strobe         (DE10-Nano JP1 Pin  15)
- *     BCM 17     : trade_trigger      (DE10-Nano JP1 Pin  16)
- *     BCM 20..27 : bbo_byte[0..7]     (DE10-Nano JP1 Pins 21..28)
- *
- * Build on Raspberry Pi 4B:
- *   gcc -O3 -Wall -o python/rpi_itch_fast python/rpi_itch_fast.c
- * ============================================================================
- */
-
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -147,12 +122,6 @@ static inline void clock_byte(uint8_t b, int delay_loops) {
     *gpclr0 = PIN_WCLK;
 }
 
-/*
- * Send 8 idle wclk pulses (with gpio_w_en = 0) before streaming Byte 0 so the
- * FPGA's 2-FF wclk reset synchronizer (wrst_meta_n -> wrst_n) exits reset
- * cleanly after KEY[0] is pressed without swallowing the first 2-byte ITCH
- * length header!
- */
 static void release_wclk_reset(int delay_loops) {
     *gpclr0 = DATA_MASK | PIN_WEN | PIN_WCLK;
     spin_delay(delay_loops);
@@ -163,10 +132,7 @@ static void release_wclk_reset(int delay_loops) {
         spin_delay(delay_loops);
     }
 }
-/*
- * Flush the 1-stage input boundary register (w_en_r, w_data_r) in itch_bbo_top
- * into async_fifo while returning w_en_r cleanly to 0.
- */
+
 static inline void flush_w_pipe(int delay_loops) {
     *gpclr0 = DATA_MASK | PIN_WEN | PIN_WCLK;
     spin_delay(delay_loops);

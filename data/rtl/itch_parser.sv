@@ -76,9 +76,7 @@ module itch_parser #(
 
             if (s_valid && s_ready) begin
                 case (state)
-                    // ---------------------------------------------------------
-                    // 2-Byte Big-Endian Framing Header
-                    // ---------------------------------------------------------
+    
                     S_LEN_HI: begin
                         len_hi <= s_data;
                         state  <= S_LEN_LO;
@@ -102,9 +100,7 @@ module itch_parser #(
                         end
                     end
 
-                    // ---------------------------------------------------------
-                    // Variable-Length ITCH 5.0 Payload
-                    // ---------------------------------------------------------
+            
                     S_PAYLOAD: begin
                         // Byte 0: Opcode decode + strict protocol length check
                         if (byte_idx == 16'd0) begin

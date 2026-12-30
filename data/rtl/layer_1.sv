@@ -2,22 +2,6 @@
 
 import itch_pkg::*;
 
-// =============================================================================
-// Hardware Level-1 Order Book & Best Bid / Best Offer (BBO) Engine (layer_1)
-// Target: Terasic DE10-Nano (Intel Cyclone V SoC: 5CSEBA6U23I7 — 553 M10Ks)
-//
-// Modular Coordinator Architecture:
-//   - u_order_table : 32,768 x 90-bit M10K open-order hash table (order_table.sv)
-//   - u_bid_table   :  8,192 x 65-bit M10K bid-price hash table  (price_table.sv)
-//   - u_ask_table   :  4,096 x 65-bit M10K ask-price hash table  (price_table.sv)
-//   - u_bid_ladder  : Top-16 sorted Bid register cache           (top_k_ladder.sv)
-//   - u_ask_ladder  : Top-16 sorted Ask register cache           (top_k_ladder.sv)
-//
-// Features:
-//   - Parallel dual-bank launch on OP_ADD & OP_REPLACE Phase-B
-//   - Tombstone-free Knuth Algorithm R deletion in all 3 BRAM tables
-//   - Exact uncached-bound refill guaranteeing 0 / 200,000 mismatches
-// =============================================================================
 module layer_1 #(
     parameter int ORD_IDX_BITS = 15,  // 2^15 = 32,768 concurrent live orders
     parameter int BID_IDX_BITS = 13,  // 2^13 =  8,192 concurrent bid price levels
@@ -47,9 +31,6 @@ module layer_1 #(
     output logic        init_done
 );
 
-    // =========================================================================
-    // Submodule Interconnect Wires
-    // =========================================================================
     // 1. Order Table (ord_mem)
     logic        ord_init_done;
     logic        ord_cmd_valid;
@@ -205,9 +186,6 @@ module layer_1 #(
         .best_qty     (ask_best_qty)
     );
 
-    // =========================================================================
-    // Thin Coordinator FSM
-    // =========================================================================
     typedef enum logic [2:0] {
         S_INIT     = 3'd0,
         S_IDLE     = 3'd1,

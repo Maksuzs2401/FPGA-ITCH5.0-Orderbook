@@ -49,9 +49,7 @@ module async_fifo #(
         end
     endfunction
 
-    // =========================================================================
     // 1. Write Pointer Handler & Read-Pointer Synchronizer (wclk domain)
-    // =========================================================================
     logic                w_push;
     logic                w_full_next;
     logic [ADDR_WIDTH:0] b_rptr_sync;
@@ -95,9 +93,7 @@ module async_fifo #(
         end
     end
 
-    // =========================================================================
     // 2. Read Pointer Handler, Write-Pointer Sync & FWFT Prefetch (rclk domain)
-    // =========================================================================
     logic                  ram_empty;
     logic                  ram_pop;
     logic                  out_valid;

@@ -11,7 +11,7 @@ package itch_pkg;
         OP_REPLACE = 2'b11   // 'U'
     } itch_op_e;
 
-    // Normalized internal FPGA bus (195 bits)
+    //internal FPGA bus (195 bits)
     typedef struct packed {
         logic [1:0]  op;             // [194:193] itch_op_e opcode
         logic        side;           // [192]     0 = Buy ('B'), 1 = Sell ('S')
@@ -20,6 +20,6 @@ package itch_pkg;
         logic [31:0] shares;         // [63:32]   Share quantity
         logic [31:0] price;          // [31:0]    Fixed-point price ($0.0001 units)
     } itch_event_t;
-
+ 
 endpackage
 

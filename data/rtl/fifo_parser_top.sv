@@ -33,9 +33,6 @@ module fifo_parser_top #(
     assign parser_s_valid = ~fifo_r_empty;
     assign fifo_r_en      = ~fifo_r_empty & parser_s_ready;
 
-    // -------------------------------------------------------------------------
-    // Stage 1A: 512x8 Gray-Coded 2-FF CDC FWFT Async FIFO (M10K BRAM)
-    // -------------------------------------------------------------------------
     async_fifo #(
         .DATA_WIDTH         (8),
         .ADDR_WIDTH         (ADDR_WIDTH),
@@ -54,9 +51,6 @@ module fifo_parser_top #(
         .r_empty       (fifo_r_empty)
     );
 
-    // -------------------------------------------------------------------------
-    // Stage 1B: ITCH 5.0 Framing, Locate Filter & Micro-Op Extractor
-    // -------------------------------------------------------------------------
     itch_parser #(
         .TARGET_LOCATE (TARGET_LOCATE)
     ) u_itch_parser (

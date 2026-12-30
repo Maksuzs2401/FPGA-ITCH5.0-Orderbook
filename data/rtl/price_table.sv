@@ -1,19 +1,5 @@
 `timescale 1ns/1ps
 
-// =============================================================================
-// Price-Level Table Submodule (price_table.sv)
-//
-// Instantiated TWICE inside layer_1:
-//   - u_bid_table (IDX_BITS = 13, IS_ASK = 0) -> 8,192 x 65-bit Bid levels
-//   - u_ask_table (IDX_BITS = 12, IS_ASK = 1) -> 4,096 x 65-bit Ask levels
-//
-// Row layout: { valid(1), price(32), total_qty(32) }
-//
-// Features:
-//   - Zero-DSP XOR-shift hashing
-//   - Linear probing + Knuth Algorithm R backward-shift deletion
-//   - Full-table scan mode to refill top_k_ladder when uncached levels surface
-// =============================================================================
 module price_table #(
     parameter int IDX_BITS = 13,  // 13 = 8,192 (Bid), 12 = 4,096 (Ask)
     parameter bit IS_ASK   = 1'b0
@@ -47,9 +33,6 @@ module price_table #(
     localparam int DEPTH   = 1 << IDX_BITS;
     localparam int ENTRY_W = 1 + 32 + 32; // {valid, px32, qty32}
 
-    // =========================================================================
-    // Zero-DSP Hash Function (tuned per Bid/Ask table width)
-    // =========================================================================
     function automatic logic [IDX_BITS-1:0] hash_px(input logic [31:0] px);
         logic [31:0] x;
         begin
@@ -62,9 +45,7 @@ module price_table #(
         end
     endfunction
 
-    // =========================================================================
-    // Cyclone V M10K Simple Dual-Port RAM with 2-Stage Read Pipeline
-    // =========================================================================
+
     (* ramstyle = "M10K, no_rw_check" *) logic [ENTRY_W-1:0] mem [0:DEPTH-1];
 
     logic                we_r;
@@ -88,9 +69,6 @@ module price_table #(
     logic [31:0] r_qty;
     assign {r_val, r_px, r_qty} = rdata;
 
-    // =========================================================================
-    // FSM States & Registers
-    // =========================================================================
     typedef enum logic [3:0] {
         S_INIT       = 4'd0,
         S_INIT_FLUSH = 4'd1,
@@ -124,9 +102,6 @@ module price_table #(
     assign d_home  = idx - r_home_r;
     assign d_hole  = idx - hole;
 
-    // =========================================================================
-    // Sequential FSM
-    // =========================================================================
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state           <= S_INIT;
@@ -257,8 +232,7 @@ module price_table #(
                     end
                 end
 
-                // Knuth Algorithm R backward-shift deletion (tombstone-free)
-                S_DEL: begin
+                // Knuth Algorithm
                     waddr_r <= hole;
                     if (!r_val || (probes == ({IDX_BITS{1'b1}} - 2'd3))) begin
                         we_r    <= 1'b1;
@@ -279,9 +253,7 @@ module price_table #(
                     end
                 end
 
-                // -------------------------------------------------------------
-                // Rare Full-Table Scan (streams valid rows to top_k_ladder)
-                // -------------------------------------------------------------
+
                 S_SCAN_W1: begin
                     raddr_r <= raddr_r + 1'b1;
                     state   <= S_SCAN_W2;

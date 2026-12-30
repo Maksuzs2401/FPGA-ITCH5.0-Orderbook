@@ -8,7 +8,7 @@ module tb_fifo_parser;
     localparam int          ADDR_WIDTH         = 9;
     localparam int          ALMOST_FULL_MARGIN = 16;
     localparam logic [15:0] TARGET_LOCATE      = 16'd13;
-    localparam int          MAX_EVENTS         = 5000; // Cap for fast iverilog sim (stimulus has 200k events)
+    localparam int          MAX_EVENTS         = 5000;
 
     // Clocks & resets
     logic wclk = 1'b0;
@@ -32,9 +32,7 @@ module tb_fifo_parser;
     itch_event_t ev_data;
     logic        ev_ready;
 
-    // -------------------------------------------------------------------------
     // DUT: Stage 1 Wrapper (Async FIFO + NASDAQ ITCH 5.0 Hardware Parser)
-    // -------------------------------------------------------------------------
     fifo_parser_top #(
         .ADDR_WIDTH         (ADDR_WIDTH),
         .ALMOST_FULL_MARGIN (ALMOST_FULL_MARGIN),
@@ -53,9 +51,7 @@ module tb_fifo_parser;
         .ev_ready      (ev_ready)
     );
 
-    // -------------------------------------------------------------------------
     // Golden Reference Tables (populated from filtered_stimulus.itch & CSV)
-    // -------------------------------------------------------------------------
     logic [7:0]  exp_raw_type [0:MAX_EVENTS-1];
     logic [1:0]  exp_op       [0:MAX_EVENTS-1];
     logic        exp_side     [0:MAX_EVENTS-1];
@@ -68,9 +64,7 @@ module tb_fifo_parser;
     integer total_file_bytes;
     integer csv_mismatches;
 
-    // -------------------------------------------------------------------------
     // Clocked Write-Domain Streamer (simulates Pi GPIO + in-flight burst stop)
-    // -------------------------------------------------------------------------
     integer itch_fd;
     logic   stream_enable;
     logic   respect_afull;
@@ -172,9 +166,7 @@ module tb_fifo_parser;
         end
     end
 
-    // -------------------------------------------------------------------------
     // Read-Domain Downstream Backpressure Generator & Event Scoreboard
-    // -------------------------------------------------------------------------
     logic                     stall_mode;
     integer                   stall_cnt;
     integer                   pass_id;
@@ -320,9 +312,7 @@ module tb_fifo_parser;
         end
     end
 
-    // -------------------------------------------------------------------------
     // Pre-Load Reference Model & Execute Both Passes
-    // -------------------------------------------------------------------------
     task preload_golden_reference;
         integer pre_fd, csv_fd;
         integer b_hi, b_lo, ch, k;
@@ -480,9 +470,7 @@ module tb_fifo_parser;
         stall_mode      = 1'b0;
         pass_id         = 1;
 
-        // ---------------------------------------------------------------------
         // PASS 1: Nominal Pi GPIO (~21.1 MHz) -> FPGA Core (100 MHz), No Stalls
-        // ---------------------------------------------------------------------
         $display("\n[PASS 1] Nominal CDC Stream (wclk=21.1 MHz, rclk=100 MHz, ev_ready=1)...");
         w_half_period = 23.7;
         r_half_period = 5.0;
@@ -516,9 +504,7 @@ module tb_fifo_parser;
         $display("[PASS 1 DONE] Bytes pushed: %0d | Events decoded: %0d/%0d | Mismatches: %0d",
                  bytes_pushed, pass1_events, num_exp_events, mismatches);
 
-        // ---------------------------------------------------------------------
         // PASS 2: Fast Writer + Downstream Order-Book Stalls + w_almost_full
-        // ---------------------------------------------------------------------
         $display("\n[PASS 2] Backpressure Stress (wclk=79.4 MHz, rclk=100 MHz, random ev_ready stalls)...");
         pass_id       = 2;
         w_half_period = 6.3;  // 12.6 ns (~79.4 MHz)
@@ -555,9 +541,7 @@ module tb_fifo_parser;
         $display("[PASS 2 DONE] Bytes pushed: %0d | Events decoded: %0d/%0d | w_almost_full triggered: %0b | Mismatches: %0d",
                  bytes_pushed, pass2_events, num_exp_events, saw_afull_pass2, mismatches);
 
-        // ---------------------------------------------------------------------
-        // Final Integration Verdict
-        // ---------------------------------------------------------------------
+        // Final Result 
         $display("----------------------------------------------------------------");
         $display("[CDC + ITCH PARSER RESULT] Pass 1: %0d/%0d | Pass 2: %0d/%0d",
                  pass1_events, num_exp_events, pass2_events, num_exp_events);

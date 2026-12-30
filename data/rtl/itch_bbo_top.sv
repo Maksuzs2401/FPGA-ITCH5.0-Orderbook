@@ -2,20 +2,6 @@
 
 import itch_pkg::*;
 
-// =============================================================================
-// Quartus Prime Top-Level Entity for Terasic DE10-Nano (5CSEBA6U23I7)
-//
-// Connects the complete hardware pipeline at 133.33 MHz (via Cyclone V PLL):
-//   PIN_V11 (50 MHz) -> altera_pll (133.333333 MHz core_clk)
-//   fifo_parser_top (async_fifo + itch_parser) -> layer_1 (Level-1 BBO Engine)
-//source C:/Users/sujal/ITCH5/ITCH5/data/rtl/de10_nano_pins.tcl
-// Features (36 total physical pins — fits DE10-Nano 2x40 GPIO + LEDs/KEY0):
-//   1. On-chip Cyclone V Fractional PLL multiplying 50 MHz PIN_V11 -> 100 MHz
-//   2. Per-domain 2-FF async-assert / sync-deassert reset synchronizers
-//      (held in reset until both KEY[0] is released and 100 MHz PLL is locked)
-//   3. Registered 128-bit BBO capture + 16-byte muxed GPIO readout (bbo_sel)
-//   4. 1-cycle hardware bbo_strobe & tight-spread trade_trigger pulse pins
-// =============================================================================
 module itch_bbo_top #(
     parameter int          ADDR_WIDTH         = 9,       // 512-byte M10K CDC FIFO
     parameter int          ALMOST_FULL_MARGIN = 16,      // RPi GPIO stop headroom
@@ -48,10 +34,8 @@ module itch_bbo_top #(
     output logic [7:0] led
 );
 
-    // =========================================================================
     // 0. Cyclone V Hardware PLL: 50.0 MHz (PIN_V11) -> 133.333333 MHz (core_clk)
     //    Integer VCO: 50 MHz * 16 = 800 MHz VCO, / 6 = 133.333333 MHz (7.500 ns)
-    // =========================================================================
     logic core_clk;
     logic pll_locked;
 
@@ -81,9 +65,7 @@ module itch_bbo_top #(
 
     wire sys_arst_n = ext_rst_n & pll_locked;
 
-    // =========================================================================
     // 1. Per-Domain 2-FF Reset Synchronizers (Async Assert, Sync Deassert)
-    // =========================================================================
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic wrst_meta_n, wrst_n;
 
@@ -110,9 +92,7 @@ module itch_bbo_top #(
         end
     end
 
-    // =========================================================================
     // 2. Registered GPIO Ingress Boundary (wclk domain)
-    // =========================================================================
     logic       w_en_r;
     logic [7:0] w_data_r;
 
@@ -126,9 +106,7 @@ module itch_bbo_top #(
         end
     end
 
-    // =========================================================================
     // 3. Stage 1: CDC FWFT Async FIFO + ITCH 5.0 Hardware Parser (100 MHz)
-    // =========================================================================
     logic        ev_valid;
     itch_event_t ev_data;
     logic        ev_ready;
@@ -151,9 +129,7 @@ module itch_bbo_top #(
         .ev_ready      (ev_ready)
     );
 
-    // =========================================================================
     // 4. Stage 2: Hardware Level-1 Order Book & BBO Engine (100 MHz)
-    // =========================================================================
     logic        bbo_valid;
     logic        bid_valid;
     logic [31:0] bid_px;
@@ -186,9 +162,7 @@ module itch_bbo_top #(
         .init_done (init_done)
     );
 
-    // =========================================================================
     // 5. 1-Cycle Latency Trigger, BBO Readout Mux & DE10-Nano Telemetry LEDs
-    // =========================================================================
     logic [127:0] bbo_latched;
     logic [3:0]   bbo_sel_r;
     logic [1:0]   bbo_upd_cnt;
@@ -247,7 +221,7 @@ module itch_bbo_top #(
         afull_s2,     // LED[3]  : FIFO almost-full backpressure active
         ask_valid,    // LED[2]  : Live AAPL Ask present in book
         bid_valid,    // LED[1]  : Live AAPL Bid present in book
-        init_done     // LED[0]  : Solid ON once 100 MHz PLL locks & 32K M10K clear finishes
+        init_done     // LED[0]  : ON once 100 MHz PLL locks & 32K M10K clear finishes
     };
 
 endmodule

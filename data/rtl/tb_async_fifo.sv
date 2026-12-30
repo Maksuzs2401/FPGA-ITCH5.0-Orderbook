@@ -48,9 +48,7 @@ module tb_async_fifo;
         .r_empty       (r_empty)
     );
 
-    // -------------------------------------------------------------------------
-    // Golden Reference Scoreboard (fixed array for iverilog -g2012 reliability)
-    // -------------------------------------------------------------------------
+    //Reference Scoreboard (fixed array for iverilog -g2012 reliability)
     logic [DATA_WIDTH-1:0] ref_mem [0:8191];
     logic [DATA_WIDTH-1:0] data_salt;
     integer                ref_tail;
@@ -104,9 +102,7 @@ module tb_async_fifo;
         end
     end
 
-    // -------------------------------------------------------------------------
     // 1-Bit Gray-Code Invariant Checkers: (diff & (diff - 1)) == 0
-    // -------------------------------------------------------------------------
     logic [ADDR_WIDTH:0] prev_g_wptr, prev_g_rptr;
     logic [ADDR_WIDTH:0] diff_w, diff_r;
 
@@ -138,9 +134,7 @@ module tb_async_fifo;
         end
     end
 
-    // -------------------------------------------------------------------------
     // Test Sequence
-    // -------------------------------------------------------------------------
     integer timeout;
     integer target_wr;
     integer pre_test4_wr;
@@ -169,9 +163,7 @@ module tb_async_fifo;
         rrst_n = 1'b1;
         repeat (3) @(posedge rclk);
 
-        // ---------------------------------------------------------------------
         // TEST 1: Fast Write (10 ns) / Slow Read (37 ns) — Full & Overflow Test
-        // ---------------------------------------------------------------------
         $display("[TEST 1] Fast Write / Slow Read: filling to w_almost_full and w_full...");
         w_half_period = 5.0;
         r_half_period = 18.5;
@@ -196,9 +188,7 @@ module tb_async_fifo;
         $display("         Done (written=%0d, read=%0d, saw_afull=%0b, saw_full=%0b)",
                  total_written, total_read, saw_afull, saw_full);
 
-        // ---------------------------------------------------------------------
         // TEST 2: Slow Write (47 ns) / Fast Read (10 ns) — Constant Empty Test
-        // ---------------------------------------------------------------------
         $display("[TEST 2] Slow Write / Fast Read: continuous reads against slow writer...");
         w_half_period = 23.5;
         r_half_period = 5.0;
@@ -217,9 +207,7 @@ module tb_async_fifo;
         r_en <= 1'b0;
         $display("         Done (written=%0d, read=%0d)", total_written, total_read);
 
-        // ---------------------------------------------------------------------
         // TEST 3: Sliding Phase (10.0 ns vs 13.7 ns) + 2,500-Byte Wrap-Around
-        // ---------------------------------------------------------------------
         $display("[TEST 3] Sliding Phase + Pointer Wrap-Around (2500 bytes, random stalls)...");
         w_half_period = 5.0;
         r_half_period = 6.85;
@@ -251,9 +239,7 @@ module tb_async_fifo;
         r_en <= 1'b0;
         $display("         Done (written=%0d, read=%0d)", total_written, total_read);
 
-        // ---------------------------------------------------------------------
         // TEST 4: 16-Byte w_almost_full Headroom Burst + Staggered Mid-Stream Reset
-        // ---------------------------------------------------------------------
         $display("[TEST 4] Checking %0d-byte post-w_almost_full burst & staggered mid-stream reset...",
                  ALMOST_FULL_MARGIN);
         w_half_period = 5.00;
@@ -338,9 +324,7 @@ module tb_async_fifo;
         $display("         Done (post-reset written=%0d, read=%0d, errors=%0d)",
                  total_written, total_read, data_errors);
 
-        // ---------------------------------------------------------------------
         // TEST 5: Near-Matched Clocks (10.00 ns vs 10.02 ns) 0/1-Byte Boundary Thrash
-        // ---------------------------------------------------------------------
         $display("[TEST 5] Near-matched clocks sweeping phase across 0/1-byte FWFT boundary (800 bytes)...");
         w_half_period = 5.00; // 10.00 ns
         r_half_period = 5.01; // 10.02 ns (20 ps phase drift per cycle)
@@ -366,9 +350,7 @@ module tb_async_fifo;
         @(posedge rclk);
         $display("         Done (epoch written=%0d, epoch read=%0d)", total_written, total_read);
 
-        // ---------------------------------------------------------------------
-        // Final Verdict
-        // ---------------------------------------------------------------------
+        //Final result summary
         $display("----------------------------------------------------------------");
         $display("[CDC FIFO RESULT] Bytes Checked: %0d | FWFT Lookahead Checks: %0d",
                  total_checked, fwft_checks);

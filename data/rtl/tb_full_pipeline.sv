@@ -2,18 +2,8 @@
 
 import itch_pkg::*;
 
-// =============================================================================
-// Full End-to-End Pipeline Verification:
-//   Raspberry Pi GPIO (wclk) -> fifo_parser_top (async_fifo + itch_parser)
-//                            -> layer_1 (DE10-Nano Hardware Level-1 BBO Engine)
-//
-// Streams 100% of data/filtered_stimulus.itch ("rb", no MAX_EVENTS cap) across
-// asynchronous clock domains and compares every single emitted BBO tuple
-// (bid_px, bid_qty, ask_px, ask_qty) on-the-fly against data/golden_bbo.csv
-// across all 200,000 AAPL book updates.
-// =============================================================================
 module tb_full_pipeline #(
-    parameter int MAX_SIM_EVENTS = 0  // 0 = full 200,000-event run; >0 = fast regression cap
+    parameter int MAX_SIM_EVENTS = 0 
 );
 
     localparam int          ADDR_WIDTH         = 9;
@@ -55,9 +45,7 @@ module tb_full_pipeline #(
     logic [31:0] ask_qty;
     logic        init_done;
 
-    // -------------------------------------------------------------------------
     // Stage 1: CDC Async FWFT FIFO + ITCH 5.0 Hardware Parser
-    // -------------------------------------------------------------------------
     fifo_parser_top #(
         .ADDR_WIDTH         (ADDR_WIDTH),
         .ALMOST_FULL_MARGIN (ALMOST_FULL_MARGIN),
@@ -76,9 +64,7 @@ module tb_full_pipeline #(
         .ev_ready      (ev_ready)
     );
 
-    // -------------------------------------------------------------------------
     // Stage 2: DE10-Nano (5CSEBA6U23I7) Hardware Level-1 Order Book & BBO Engine
-    // -------------------------------------------------------------------------
     layer_1 #(
         .ORD_IDX_BITS (15), // 32,768 orders     (~360 M10Ks)
         .BID_IDX_BITS (13), //  8,192 bid levels ( ~65 M10Ks)
@@ -102,9 +88,7 @@ module tb_full_pipeline #(
         .init_done (init_done)
     );
 
-    // -------------------------------------------------------------------------
     // Clocked Write-Domain Streamer (Raspberry Pi 4B GPIO + w_almost_full stop)
-    // -------------------------------------------------------------------------
     integer itch_fd;
     integer csv_fd;
     logic   stream_enable;

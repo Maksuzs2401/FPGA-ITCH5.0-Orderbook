@@ -7,7 +7,8 @@ python/rpi_itch_fast
 __pycache__/
 *.pyc
 
-# Quartus build artifacts (if built inside repo)
+# Quartus build artifacts & editor backups
+*.bak
 output_files/
 db/
 incremental_db/

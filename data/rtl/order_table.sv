@@ -2,18 +2,6 @@
 
 import itch_pkg::*;
 
-// =============================================================================
-// Order Table Submodule (order_table.sv)
-//
-// Stores all currently open orders in Cyclone V M10K BRAM (32,768 x 90 bits):
-//   Row layout: { valid(1), side(1), tag(32), price(32), shares(SHARES_W) }
-//
-// Features:
-//   - Zero-DSP XOR-shift hashing (fold_order_ref + hash_ord)
-//   - Linear probing for collision handling
-//   - Tombstone-free Knuth Algorithm R backward-shift deletion
-//   - Registered M10K inputs/outputs (ram_q -> rdata) for high-Fmax timing
-// =============================================================================
 module order_table #(
     parameter int IDX_BITS = 15,  // 2^15 = 32,768 concurrent live orders
     parameter int SHARES_W = 24   // 24-bit per-order shares (up to 16,777,215)
@@ -43,9 +31,7 @@ module order_table #(
     localparam int DEPTH   = 1 << IDX_BITS;
     localparam int ENTRY_W = 2 + 32 + 32 + SHARES_W; // {valid, side, tag32, px32, sh24}
 
-    // =========================================================================
-    // Zero-DSP Hash & Clamp Helpers
-    // =========================================================================
+
     function automatic logic [31:0] fold_order_ref(input logic [63:0] ref64);
         fold_order_ref = ref64[31:0] ^ ref64[63:32];
     endfunction
@@ -69,9 +55,6 @@ module order_table #(
         end
     endfunction
 
-    // =========================================================================
-    // Cyclone V M10K Simple Dual-Port RAM with 2-Stage Read Pipeline
-    // =========================================================================
     (* ramstyle = "M10K, no_rw_check" *) logic [ENTRY_W-1:0] mem [0:DEPTH-1];
 
     logic                we_r;
@@ -97,9 +80,7 @@ module order_table #(
     logic [SHARES_W-1:0] r_sh;
     assign {r_val, r_side, r_tag, r_px, r_sh} = rdata;
 
-    // =========================================================================
-    // FSM States & Registers
-    // =========================================================================
+ 
     typedef enum logic [2:0] {
         S_INIT       = 3'd0,
         S_INIT_FLUSH = 3'd1,
@@ -135,9 +116,7 @@ module order_table #(
     assign d_home            = idx - r_home_r;
     assign d_hole            = idx - hole;
 
-    // =========================================================================
-    // Sequential FSM
-    // =========================================================================
+    
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state          <= S_INIT;
@@ -262,8 +241,7 @@ module order_table #(
                     end
                 end
 
-                // Knuth Algorithm R backward-shift deletion (tombstone-free)
-                S_DEL: begin
+                // Knuth Algorithm R backward-shift deletion
                     waddr_r <= hole;
                     if (!r_val || (probes == ({IDX_BITS{1'b1}} - 2'd3))) begin
                         we_r    <= 1'b1;

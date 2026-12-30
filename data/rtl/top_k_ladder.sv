@@ -1,19 +1,5 @@
 `timescale 1ns/1ps
 
-// =============================================================================
-// Sorted Top-K Price Ladder Cache (top_k_ladder.sv)
-//
-// Instantiated TWICE inside layer_1:
-//   - u_bid_ladder (IS_ASK = 0) -> Top-16 highest Buy prices  (slot 0 = Best Bid)
-//   - u_ask_ladder (IS_ASK = 1) -> Top-16 lowest  Sell prices (slot 0 = Best Ask)
-//
-// Features:
-//   - 2-stage pipelined update (S_PREP -> S_APPLY) for 133.33 MHz timing:
-//       PREP  : 16 parallel 32-bit comparators -> 1-bit flag FFs
-//       APPLY : 1-bit boolean shift mux -> Top-16 price/qty FFs
-//   - Tracks uncached_bound (max_uncached_bid / min_uncached_ask) so it knows
-//     the exact moment a BRAM refill scan is required (guarantees 0 mismatches!)
-// =============================================================================
 module top_k_ladder #(
     parameter int TOP_K  = 16,
     parameter bit IS_ASK = 1'b0
