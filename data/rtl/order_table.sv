@@ -57,10 +57,10 @@ module order_table #(
 
     (* ramstyle = "M10K, no_rw_check" *) logic [ENTRY_W-1:0] mem [0:DEPTH-1];
 
-    logic                we_r;
-    logic [IDX_BITS-1:0] waddr_r, raddr_r;
-    logic [ENTRY_W-1:0]  wdata_r, ram_q, rdata;
-    logic [IDX_BITS-1:0] r_home_r;
+    logic                we_r; // Write enable for memory
+    logic [IDX_BITS-1:0] waddr_r, raddr_r; // Write and read addresses for memory
+    logic [ENTRY_W-1:0]  wdata_r, ram_q, rdata; // data waiting to be written to BRAM, 1st reg stage of BRAM read, 2nd reg stage of BRAM read
+    logic [IDX_BITS-1:0] r_home_r; // Registered home index for the read entry
 
     always_ff @(posedge clk) begin
         if (we_r) mem[waddr_r] <= wdata_r;
@@ -93,22 +93,30 @@ module order_table #(
     } state_e;
 
     state_e              state;
-    logic [IDX_BITS-1:0] init_idx;
+    // idx: current hash-slot being examined
+    // hole: slot currently considered empty during backward-shift deletion
+    // probes: counts how many slots have been examined while probing
+    logic [IDX_BITS-1:0] idx, hole, probes; 
+    logic [IDX_BITS-1:0] init_idx; //Address counter used to clear every BRAM entry during initialization.
+    
+    // idx: current hash-slot being examined
+    // hole: slot currently considered empty during backward-shift deletion
+    // probes: counts how many slots have been examined while probing
     logic [IDX_BITS-1:0] idx, hole, probes;
 
-    logic [1:0]          op_r;
-    logic                side_r;
-    logic [31:0]         tag_r;
-    logic [31:0]         px_r;
-    logic [SHARES_W-1:0] sh_r;
+    logic [1:0]          op_r; //stores the operation being performed (add, modify, delete, reduce)
+    logic                side_r; //stores the side of the order (buy or sell)
+    logic [31:0]         tag_r; //stores the tag of the order
+    logic [31:0]         px_r; //stores the price of the order
+    logic [SHARES_W-1:0] sh_r; //stores the shares of the order
 
     assign init_done = (state != S_INIT) && (state != S_INIT_FLUSH);
 
     // Local combinational helpers
-    logic                is_partial_reduce;
-    logic [SHARES_W-1:0] partial_rem_sh;
-    logic [SHARES_W-1:0] removed_sh;
-    logic [IDX_BITS-1:0] d_home, d_hole;
+    logic                is_partial_reduce; //indicates if the current operation is a partial reduce
+    logic [SHARES_W-1:0] partial_rem_sh; //remaining shares after a partial reduce
+    logic [SHARES_W-1:0] removed_sh; //shares removed from the order
+    logic [IDX_BITS-1:0] d_home, d_hole; //distance from current index to home and hole indices
 
     assign is_partial_reduce = (op_r == OP_REDUCE) && (r_sh > sh_r);
     assign partial_rem_sh    = r_sh - sh_r;
@@ -242,6 +250,7 @@ module order_table #(
                 end
 
                 // Knuth Algorithm R backward-shift deletion
+                S_DEL: begin
                     waddr_r <= hole;
                     if (!r_val || (probes == ({IDX_BITS{1'b1}} - 2'd3))) begin
                         we_r    <= 1'b1;
