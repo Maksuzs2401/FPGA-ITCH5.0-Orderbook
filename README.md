@@ -2,7 +2,7 @@
 
 A deterministic, synthesizable SystemVerilog **NASDAQ TotalView-ITCH 5.0 market-data feed handler and Level-1 Best Bid / Best Offer (BBO) accelerator** running on a **Terasic DE10-Nano (Intel Cyclone V SoC FPGA: `5CSEBA6U23I7`)**, driven live over an 8-bit source-synchronous parallel GPIO bus by a **Raspberry Pi 4B** exchange simulator.
 
-Every single book update across **200,000 real `AAPL` orders** (`6,247,743` framed ITCH 5.0 bytes from `12302019.NASDAQ_ITCH50`) is verified bit-for-bit on both RTL simulation (`iverilog`/`vvp`) and **live Cyclone V silicon** with **`0` mismatches**.
+Every single book update across **200,000 real `AAPL` orders** (`6,247,743` framed ITCH 5.0 bytes from `12302019.NASDAQ_ITCH50`) is verified on both RTL simulation (`iverilog`/`vvp`) and **live Cyclone V silicon** with **`0` mismatches**.
 
 ---
 
