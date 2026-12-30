@@ -258,5 +258,25 @@ python3 python/rpi_itch_streamer.py --latency
 │   ├── rpi_itch_fast.c             # Native /dev/gpiomem C driver, verifier & latency profiler
 │   └── itch_golden.py              # Reference Python ITCH 5.0 parser & golden BBO generator
 ├── docs/                           # Architecture diagrams, Quartus reports & silicon screenshots
+├── LICENSE                         # MIT License
 └── README.md
 ```
+
+---
+
+## References & Resources
+- **[NASDAQ TotalView-ITCH 5.0 Specification (Official PDF)](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/NQTVITCHSpecification.pdf):** Official message formats, byte offsets, and fixed-point price encoding (`$0.0001` units) for `A`, `F`, `E`, `C`, `X`, `D`, and `U` messages, verified against the `12302019.NASDAQ_ITCH50` sample capture.
+- **Clifford E. Cummings (SNUG 2002):** *Simulation and Synthesis Techniques for Asynchronous FIFO Design* — Gray-coded pointer clock-domain crossing and 2-FF metastability synchronization used in `async_fifo.sv`.
+- **Donald E. Knuth — *The Art of Computer Programming, Vol. 3* (Algorithm R):** Tombstone-free backward-shift deletion for open-addressing linear-probing hash tables used in `order_table.sv` and `price_table.sv`.
+- **Intel Cyclone V Device Handbook & Terasic DE10-Nano User Manual:** `5CSEBA6U23I7` M10K BRAM inference guidelines, `altera_pll` configuration, and `GPIO_0` (`JP1`) pin assignments.
+- **Broadcom BCM2711 ARM Peripherals Datasheet:** Direct `/dev/gpiomem` `GPFSEL` / `GPSET` / `GPCLR` / `GPLEV` register access used in `python/rpi_itch_fast.c`.
+
+### Recommended Video References
+- [Inside a Real High-Frequency Trading System | HFT Architecture](https://youtu.be/iwRaNYa8yTw) — End-to-end HFT feed handler, order book, and FPGA tick-to-trade architecture overview.
+- [Understand the Orderbook Like a Quant](https://youtu.be/C24m5WEYWxE) — Breakdown of Level-1 (BBO), Level-2 (Market by Price), and Level-3 (Market by Order) order books.
+- [Learn Hash Tables in 13 Minutes](https://youtu.be/FsfRsGFHuv4) — Core hash-table indexing and collision-handling concepts behind `order_table.sv` and `price_table.sv`.
+
+---
+
+## License
+This project is licensed under the [MIT License](LICENSE).
