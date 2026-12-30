@@ -31,7 +31,10 @@ Every single book update across **200,000 real `AAPL` orders** (`6,247,743` fram
 4. **Modular Level-1 Order Book (`layer_1.sv`):** Coordinates three reusable M10K/register submodules (`order_table.sv`, `price_table.sv ×2`, `top_k_ladder.sv ×2`) to track all open AAPL orders and aggregated price levels, maintaining the live Best Bid (`bid_px`, `bid_qty`) and Best Offer (`ask_px`, `ask_qty`) after every event.
 5. **Output Mux, 1-Cycle Trigger & Telemetry (`itch_bbo_top.sv`):** Latches the 128-bit BBO snapshot (`{ask_qty, ask_px, bid_qty, bid_px}`), exposes it to the Pi over a `16:1` byte mux (`bbo_sel[3:0]` → `bbo_byte[7:0]`), pulses a 1-cycle `bbo_strobe` and tight-spread `trade_trigger` (`ask_px - bid_px <= $0.0200`), and drives all 8 onboard `LED[7:0]`.
 
-> **Design Scope Note:** This project focuses strictly on deterministic market-data ingestion, CDC, hardware protocol parsing, and cycle-accurate Level-1 BBO maintenance (plus a 1-cycle tight-spread hardware trigger for wire-to-wire latency benchmarking). All **112 DSP blocks (`100%`)** remain free for plugging in a downstream Stage-3 signal/math engine (e.g., microprice, order-book imbalance, or EMA crossover) directly onto `layer_1`'s BBO ports.
+> **Design Decision — Why Raspberry Pi 4B over the Onboard Cyclone V ARM Linux (HPS)?**
+> While the DE10-Nano has an onboard dual-core ARM Cortex-A9 (HPS) that can run Linux, configuring the HPS-to-FPGA Qsys/AXI bridge and embedded Linux environment carries a steep setup learning curve. Because I already had hands-on experience with the **Raspberry Pi 4B**, using it as the external ITCH streamer let me reach the exact same end-to-end streaming goal much faster over `/dev/gpiomem` — with the added benefit of exercising a true physical off-chip clock-domain crossing (`wclk` → `133.33 MHz` `core_clk`) and direct wire-to-wire latency measurement.
+
+> **Design Scope Note:** This project focuses strictly on deterministic market-data ingestion, CDC, hardware protocol parsing, and cycle-accurate Level-1 BBO maintenance (plus a 1-cycle tight-spread hardware trigger for wire-to-wire latency benchmarking). a downstream Stage-3 signal/math engine (e.g., microprice, order-book imbalance, or EMA crossover) directly onto `layer_1`'s BBO ports can be built in further development.
 
 ---
 
@@ -56,13 +59,13 @@ Defines the `itch_op_e` enum (`OP_ADD`, `OP_REDUCE`, `OP_DELETE`, `OP_REPLACE`) 
 - **`itch_parser.sv`:**
   - **`S_LEN_HI` / `S_LEN_LO`:** Reads the 2-byte big-endian length prefix (`msg_len`) in front of each ITCH frame and clears working registers.
   - **`S_PAYLOAD`:** Counts `byte_idx` from `0` to `msg_len - 1`, verifies exact ITCH 5.0 length per message type on Byte `0`, filters `Stock Locate == 13` (`AAPL`) on Bytes `1..2`, and shifts big-endian fields (`order_ref`, `side`, `shares`, `price`, `new_order_ref`) on the fly at 1 byte/clock.
-  - **Zero-bubble backpressure:** `assign s_ready = !ev_valid || ev_ready;` stalls upstream reads only when holding an unconsumed event while `layer_1` is busy.
+  - **Backpressure logic** `assign s_ready = !ev_valid || ev_ready;` stalls upstream reads only when holding an unconsumed event while `layer_1` is busy.
 
 ---
 
-### 3. Stage 2: Modular Level-1 Order Book (`layer_1.sv` + 3 Submodules)
+### 3. Stage 2: Modular Level-1 Order Book (`layer_1.sv`)
 
-#### Dataset Profiling & BRAM Sizing Math
+#### Dataset & BRAM Sizing Math
 Before choosing table sizes, all 200,000 `AAPL` events in `data/filtered_stimulus.itch` were profiled to measure worst-case simultaneous concurrency and fit comfortably inside the Cyclone V's `553` M10K blocks:
 
 | Table / Module | Peak Live Concurrency | Allocated Table Size | Row Format & Width | Peak Load Factor |
@@ -72,22 +75,22 @@ Before choosing table sizes, all 200,000 `AAPL` events in `data/filtered_stimulu
 | **`price_table.sv`** (`u_ask_table`) | `1,160` ask levels | `4,096` (`2^12`) | `{valid(1), px(32), total_qty(32)}` = **65b** | `28.3%` |
 | **`top_k_ladder.sv`** (`×2`) | Top-16 per side | `16` Bid + `16` Ask FFs | Sorted `{px(32), qty(32)}` + `uncached_bound(32)` | — |
 
-> **Why `ord_mem` is 90 bits instead of 195 bits:** Once an order is live in the book, `op` (2b) and `new_order_ref` (64b) are no longer needed, `order_ref` is folded 64b → 32b (`ref[31:0] ^ ref[63:32]`, peak ref = `29.5M` < `2^25`), and `shares` is safely clamped to 24b (up to `16.7M` shares/order vs peak `52,653`). This cuts Order Table BRAM usage by over **50%**.
+> **`ord_mem` is 90 bits instead of 195 bits because:** Once an order is live in the book, `op` (2b) and `new_order_ref` (64b) are no longer needed, `order_ref` is folded 64b → 32b (`ref[31:0] ^ ref[63:32]`, peak ref = `29.5M` < `2^25`), and `shares` is safely clamped to 24b (up to `16.7M` shares/order vs peak `52,653`). 
 
 #### Key Hardware Algorithms Inside `layer_1`
-1. **Zero-DSP XOR-Shift Hashing:** `hash_ord` and `hash_px` scramble bits using only bit-shifts and XOR (`^`) — zero multipliers or DSP blocks, running in 1 LUT stage.
+1. **XOR-Shift Hashing:** `hash_ord` and `hash_px` scramble bits using only bit-shifts and XOR (`^`), running in 1 LUT stage.
 2. **2-Stage Pipelined M10K Reads (`ram_q` → `rdata`):** Every BRAM read registers `ram_q` inside the M10K hard output register and pipelines it into a fabric FF (`rdata`) next to the FSM while pre-computing `r_home_r` 1 cycle early, breaking cross-die routing paths for `133.33 MHz` closure.
 3. **Tombstone-Free Deletion (Knuth Algorithm R):** Deleting an order or emptied price level shifts displaced hash neighbors backward into the hole (`d_home >= d_hole`) instead of leaving tombstones, keeping probe chains short across all 200,000 events.
 4. **Parallel Dual-Bank Launch (`OP_ADD` & `OP_REPLACE` Phase-B):** `layer_1.sv` fires `u_order_table` and the active `price_table` simultaneously on the same clock edge.
 5. **Top-16 Sorted Register Ladder + Exactness Bound (`top_k_ladder.sv`):**
-   - Pipelined into **Stage 1 (`PREP`)** (16 parallel 32-bit comparators → 1-bit flag FFs) and **Stage 2 (`APPLY`)** (pure 1-bit boolean shift mux).
+   - Pipelined into **Stage 1 (`PREP`)** (16 parallel 32-bit comparators → 1-bit flag FFs) and **Stage 2 (`APPLY`)** (1-bit boolean shift mux).
    - Tracks `max_uncached_bid` (highest bid evicted below slot 15) and `min_uncached_ask`. Whenever slot `0` drops to `<= max_uncached_bid` (or `>= min_uncached_ask`), `price_table` automatically streams a BRAM refill scan into `top_k_ladder` — occurring only **76 times (Bids)** and **51 times (Asks)** across 200,000 events (< `0.06%`) while guaranteeing **0 mismatches**.
 
 ---
 
 ## Quartus Synthesis, Resource Utilization & Timing Closure
 
-### 1. Quartus Prime Flow Summary (`24.1std.0 Lite`, `5CSEBA6U23I7`)
+### 1. Quartus Prime Flow Summary
 
 | Resource | Usage | Available | Utilization |
 | :--- | :---: | :---: | :---: |
@@ -129,8 +132,6 @@ Every optimization below was measured end-to-end across **25,000 live AAPL order
 | **Gen 2** | `100 MHz` PLL, 11-clk serial (`+0.680 ns` slack) | `133 ns` | `263 ns` | `282 ns` | `337 ns` | `384.7 ns` | `110.0 ns` |
 | **Gen 3** | `120 MHz` PLL, 8-clk parallel (`+0.025 ns` slack) | `160 ns` | `215 ns` | `216 ns` | `290 ns` | `309.8 ns` | `66.7 ns` |
 | **Gen 4** | **`133.33 MHz` PLL**, parallel + fast-bypass emit | **`133 ns`** | **`207 ns`** | **`226 ns`** | **`226 ns`** | **`282.0 ns`** | **`52.5 ns`** |
-
-*(Key engineering wins: cut median round-trip latency in half (`411 ns → 207 ns`), slashed p50→p99 tail jitter down to **`19 ns`**, resolved `-7.140 ns` initial setup failure into `+0.309 ns` positive slack via 2-stage M10K reads & modular pipelining, and fixed real-hardware gated-`wclk` CDC backpressure and `KEY[0]` reset-sync edge cases.)*
 
 ---
 
